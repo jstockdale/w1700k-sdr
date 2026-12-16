@@ -14,7 +14,7 @@
  * or changed in one bit, is not this.
  *
  * The keys a unit trusts are a list (FILE): its epoch and generation, and up to
- * eight keys, each with a scope that says what the key may seal.
+ * sixteen keys, each with a scope that says what the key may seal.
  *
  *   w1700k-sdr keys 2.3
  *   <64 hex digits>  root  <name>
@@ -63,6 +63,7 @@
  * on a host for the tests.
  */
 #include <errno.h>
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -171,7 +172,7 @@ static bool one_encoding(const uint8_t point[32])
 /* A list in its one form, or why it is not one. Every byte is printable or a line
  * feed; it ends in one line feed; the first line is the product, `keys`, the epoch,
  * a dot and the generation, each a number from 1 written the one way a number is;
- * each line after it is a key, two spaces, a scope, two spaces, a name. One to eight keys, no key and no
+ * each line after it is a key, two spaces, a scope, two spaces, a name. One to sixteen keys, no key and no
  * name twice, no key of small order, and a root key among them: a list without
  * one could never have its root or keys lines changed again. */
 static const char *parse_list(const uint8_t *text, size_t size, struct list *list)
@@ -217,7 +218,7 @@ static const char *parse_list(const uint8_t *text, size_t size, struct list *lis
 
 		end = (size_t)((const uint8_t *)memchr(text + at, '\n', size - at) - text);
 		if (list->count == KEYS_MOST)
-			return "it holds more than eight keys";
+			return "it holds more than sixteen keys";
 		if (end - at < 64 + 2)
 			return "a line of it is not a key, a scope and a name";
 		for (int i = 0; i < 32; i++) {
@@ -300,11 +301,14 @@ static void fingerprint(const uint8_t key[32], char out[17])
 		sprintf(out + 2 * i, "%02x", hash[i]);
 }
 
-/* Whole, or not there: `path` is written beside itself and moved into place. */
+/* Whole, or not there: `path` is written beside itself, moved into place, and its
+ * directory synced so the rename survives a sudden power cut. */
 static int write_file(const char *path, const void *data, size_t size)
 {
-	char part[512];
+	char part[512], dir[512];
+	const char *slash;
 	FILE *file;
+	int dirfd;
 
 	if (snprintf(part, sizeof part, "%s.part", path) >= (int)sizeof part)
 		return -1;
@@ -319,6 +323,22 @@ static int write_file(const char *path, const void *data, size_t size)
 	if (fclose(file) != 0 || rename(part, path) != 0) {
 		remove(part);
 		return -1;
+	}
+	slash = strrchr(path, '/');
+	if (!slash) {
+		strcpy(dir, ".");
+	} else if (slash == path) {
+		strcpy(dir, "/");
+	} else if ((size_t)(slash - path) < sizeof dir) {
+		memcpy(dir, path, (size_t)(slash - path));
+		dir[slash - path] = '\0';
+	} else {
+		return 0;
+	}
+	dirfd = open(dir, O_RDONLY);
+	if (dirfd >= 0) {
+		(void)fsync(dirfd);
+		close(dirfd);
 	}
 	return 0;
 }
@@ -649,12 +669,16 @@ static enum held read_list(const char *path, struct list *list, const char **why
 		struct list *next = &lists[links & 1];
 
 		at = ftell(file);
+		*why = "it is too long to be a key chain";
+		if (at < 0 || at > (long)CHAIN_MOST)
+			goto damaged;
 		got = fread(prefix, 1, sizeof prefix, file);
 		if (got == 0 && feof(file))
 			break;
 		length = (long)prefix[0] | (long)prefix[1] << 8 | (long)prefix[2] << 16 | (long)prefix[3] << 24;
 		*why = "it is cut short";
 		if (got != sizeof prefix || prefix[3] || length > RELEASE_ENVELOPE_MOST ||
+		    at + (long)sizeof prefix + length > (long)CHAIN_MOST ||
 		    fread(envelope, 1, (size_t)length, file) != (size_t)length)
 			goto damaged;
 		*why = "a list in it is not borne out by its seal and the list before it";
@@ -942,13 +966,100 @@ static int kept_statement(const char *path, const struct list *held, struct stat
 	}
 }
 
+/* Minimal FIPS 180-4 SHA-256 (Monocypher carries SHA-512 and BLAKE2b, not SHA-256),
+ * used to compare a held list's text against a statement's list_sha256. */
+static uint32_t rotr32(uint32_t x, unsigned n)
+{
+	return (x >> n) | (x << (32 - n));
+}
+
+static void sha256_block(uint32_t state[8], const uint8_t block[64])
+{
+	static const uint32_t k[64] = {
+		0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+		0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+		0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+		0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+		0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+		0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+		0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+		0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+	};
+	uint32_t w[64], a, b, c, d, e, f, g, h;
+
+	for (int i = 0; i < 16; i++)
+		w[i] = ((uint32_t)block[4 * i] << 24) | ((uint32_t)block[4 * i + 1] << 16) |
+		       ((uint32_t)block[4 * i + 2] << 8) | (uint32_t)block[4 * i + 3];
+	for (int i = 16; i < 64; i++) {
+		uint32_t s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+		uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+		w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+	}
+	a = state[0]; b = state[1]; c = state[2]; d = state[3];
+	e = state[4]; f = state[5]; g = state[6]; h = state[7];
+	for (int i = 0; i < 64; i++) {
+		uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+		uint32_t ch = (e & f) ^ (~e & g);
+		uint32_t t1 = h + S1 + ch + k[i] + w[i];
+		uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+		uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+		uint32_t t2 = S0 + maj;
+
+		h = g; g = f; f = e; e = d + t1;
+		d = c; c = b; b = a; a = t1 + t2;
+	}
+	state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+	state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+}
+
+static void sha256_hex(const uint8_t *data, size_t size, char out[65])
+{
+	uint32_t state[8] = {
+		0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+		0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+	};
+	uint8_t tail[128];
+	size_t full = size & ~(size_t)63, rem = size - full, pad_len;
+	uint64_t bits = (uint64_t)size * 8;
+
+	for (size_t off = 0; off < full; off += 64)
+		sha256_block(state, data + off);
+	memset(tail, 0, sizeof tail);
+	if (rem)
+		memcpy(tail, data + full, rem);
+	tail[rem] = 0x80;
+	pad_len = rem < 56 ? 64 : 128;
+	for (int i = 0; i < 8; i++)
+		tail[pad_len - 8 + i] = (uint8_t)(bits >> (56 - 8 * i));
+	for (size_t off = 0; off < pad_len; off += 64)
+		sha256_block(state, tail + off);
+	for (int i = 0; i < 8; i++)
+		sprintf(out + 8 * i, "%08x", state[i]);
+	out[64] = '\0';
+}
+
+static const char *standing_of(const struct statement *statement, const struct list *held)
+{
+	char digest[65];
+	int cmp = names(statement, held);
+
+	if (cmp > 0)
+		return "behind";
+	if (cmp == 0) {
+		sha256_hex(held->text, held->size, digest);
+		if (strcmp(digest, statement->list) != 0)
+			return "another";
+	}
+	return "current";
+}
+
 static void print_statement(const struct statement *statement, const struct list *held)
 {
 	printf("statement=%llu\ndomain=%s\nlist=%llu.%llu\nlist_sha256=%s\nrelease=%llu\nmanifest=%s\n"
 	       "sealed=%llu\nuntil=%llu\nstanding=%s\n", (unsigned long long)statement->number, statement->domain,
 	       (unsigned long long)statement->epoch, (unsigned long long)statement->generation, statement->list,
 	       (unsigned long long)statement->release, statement->manifest, (unsigned long long)statement->sealed,
-	       (unsigned long long)statement->until, names(statement, held) > 0 ? "behind" : "current");
+	       (unsigned long long)statement->until, standing_of(statement, held));
 }
 
 /* What the unit keeps of what is current, said: exit 0 with it, 1 with none, 2 damaged. */
@@ -1028,7 +1139,7 @@ static int current(const char *keys_path, const char *kept_path, const char *out
 	printf("statement=%llu list=%llu.%llu release=%llu until=%llu sealed_by=%s standing=%s\n",
 	       (unsigned long long)offered.number, (unsigned long long)offered.epoch,
 	       (unsigned long long)offered.generation, (unsigned long long)offered.release,
-	       (unsigned long long)offered.until, by->name, names(&offered, &held) > 0 ? "behind" : "current");
+	       (unsigned long long)offered.until, by->name, standing_of(&offered, &held));
 	return 0;
 }
 
@@ -1109,37 +1220,248 @@ static const char *image_named(const char *kind)
 	return NULL;
 }
 
-/* Is `listed` (an image's digest, as the manifest writes it) inside the entry of the file
- * `name`: after "name": { and before that object's closing brace? An entry holds a digest
- * and a length and no object of its own. */
-static bool listed_as(const char *manifest, const char *name, const char *listed)
+/* Minimal RFC 8259 JSON scanner for manifest lookup: finds `digest` strictly as the
+ * `"sha256"` string inside `"files"` -> `<name>` (or any entry inside `"files"` when
+ * `name` is NULL), regardless of whitespace, key order, or other fields in the manifest. */
+static void json_ws(const char **p)
 {
-	char key[64];
-	size_t length = (size_t)snprintf(key, sizeof key, "\"%s\"", name);
+	while (**p == ' ' || **p == '\t' || **p == '\r' || **p == '\n')
+		(*p)++;
+}
 
-	for (const char *at = manifest; (at = strstr(at, key)) != NULL; at += length) {
-		const char *entry = at + length, *end, *found;
+static bool json_string(const char **p, const char **start, size_t *length, bool *escaped)
+{
+	const char *at = *p;
+	bool has_escape = false;
 
-		entry += strspn(entry, " \t\r\n");
-		if (*entry++ != ':')
-			continue;
-		entry += strspn(entry, " \t\r\n");
-		if (*entry != '{')
-			continue;
-		end = strchr(entry, '}');
-		found = strstr(entry, listed);
-		if (end && found && found < end)
+	if (*at++ != '"')
+		return false;
+	*start = at;
+	while (*at && *at != '"') {
+		if ((unsigned char)*at < 0x20)
+			return false;
+		if (*at == '\\') {
+			has_escape = true;
+			at++;
+			if (!*at)
+				return false;
+		}
+		at++;
+	}
+	if (*at != '"')
+		return false;
+	*length = (size_t)(at - *start);
+	if (escaped)
+		*escaped = has_escape;
+	*p = at + 1;
+	return true;
+}
+
+static bool json_skip_value(const char **p, int depth)
+{
+	const char *s;
+	size_t n;
+
+	if (depth > 16)
+		return false;
+	json_ws(p);
+	if (**p == '"')
+		return json_string(p, &s, &n, NULL);
+	if (**p == '{') {
+		(*p)++;
+		json_ws(p);
+		if (**p == '}') {
+			(*p)++;
 			return true;
+		}
+		for (;;) {
+			json_ws(p);
+			if (!json_string(p, &s, &n, NULL))
+				return false;
+			json_ws(p);
+			if (*(*p)++ != ':')
+				return false;
+			if (!json_skip_value(p, depth + 1))
+				return false;
+			json_ws(p);
+			if (**p == '}') {
+				(*p)++;
+				return true;
+			}
+			if (*(*p)++ != ',')
+				return false;
+		}
+	}
+	if (**p == '[') {
+		(*p)++;
+		json_ws(p);
+		if (**p == ']') {
+			(*p)++;
+			return true;
+		}
+		for (;;) {
+			if (!json_skip_value(p, depth + 1))
+				return false;
+			json_ws(p);
+			if (**p == ']') {
+				(*p)++;
+				return true;
+			}
+			if (*(*p)++ != ',')
+				return false;
+		}
+	}
+	if (!strncmp(*p, "true", 4)) { *p += 4; return true; }
+	if (!strncmp(*p, "false", 5)) { *p += 5; return true; }
+	if (!strncmp(*p, "null", 4)) { *p += 4; return true; }
+	if (**p == '-' || (**p >= '0' && **p <= '9')) {
+		if (**p == '-')
+			(*p)++;
+		if (**p < '0' || **p > '9')
+			return false;
+		while (**p >= '0' && **p <= '9')
+			(*p)++;
+		if (**p == '.') {
+			(*p)++;
+			if (**p < '0' || **p > '9')
+				return false;
+			while (**p >= '0' && **p <= '9')
+				(*p)++;
+		}
+		if (**p == 'e' || **p == 'E') {
+			(*p)++;
+			if (**p == '+' || **p == '-')
+				(*p)++;
+			if (**p < '0' || **p > '9')
+				return false;
+			while (**p >= '0' && **p <= '9')
+				(*p)++;
+		}
+		return true;
 	}
 	return false;
 }
 
-/* `kind` NULL: as any image of the manifest. A root is asked for as the root and a loader as the
+static bool json_str_eq(const char *s, size_t len, bool escaped, const char *want)
+{
+	return !escaped && len == strlen(want) && memcmp(s, want, len) == 0;
+}
+
+/* Scans one file entry object `{ ... }` for `"sha256": "<digest>"`, advancing `*p` past `}`. */
+static bool entry_has_sha256(const char **p, const char *digest, bool *matched)
+{
+	*matched = false;
+	json_ws(p);
+	if (**p != '{')
+		return json_skip_value(p, 2);
+	(*p)++;
+	json_ws(p);
+	if (**p == '}') {
+		(*p)++;
+		return true;
+	}
+	for (;;) {
+		const char *key, *val;
+		size_t klen, vlen;
+		bool kesc, vesc;
+
+		json_ws(p);
+		if (!json_string(p, &key, &klen, &kesc))
+			return false;
+		json_ws(p);
+		if (*(*p)++ != ':')
+			return false;
+		json_ws(p);
+		if (json_str_eq(key, klen, kesc, "sha256") && **p == '"') {
+			if (!json_string(p, &val, &vlen, &vesc))
+				return false;
+			if (json_str_eq(val, vlen, vesc, digest))
+				*matched = true;
+		} else if (!json_skip_value(p, 3)) {
+			return false;
+		}
+		json_ws(p);
+		if (**p == '}') {
+			(*p)++;
+			return true;
+		}
+		if (*(*p)++ != ',')
+			return false;
+	}
+}
+
+/* Looks inside top-level `"files": { ... }` for an image named `name` (or any image if
+ * `name` is NULL) whose `"sha256"` field equals `digest`. */
+static bool listed_in_files(const char *manifest, const char *name, const char *digest)
+{
+	const char *p = manifest;
+
+	json_ws(&p);
+	if (*p++ != '{')
+		return false;
+	json_ws(&p);
+	if (*p == '}')
+		return false;
+	for (;;) {
+		const char *key;
+		size_t klen;
+		bool kesc;
+
+		json_ws(&p);
+		if (!json_string(&p, &key, &klen, &kesc))
+			return false;
+		json_ws(&p);
+		if (*p++ != ':')
+			return false;
+		json_ws(&p);
+		if (json_str_eq(key, klen, kesc, "files") && *p == '{') {
+			p++;
+			json_ws(&p);
+			if (*p == '}')
+				return false;
+			for (;;) {
+				const char *entry_name;
+				size_t elen;
+				bool eesc, matched = false;
+
+				json_ws(&p);
+				if (!json_string(&p, &entry_name, &elen, &eesc))
+					return false;
+				json_ws(&p);
+				if (*p++ != ':')
+					return false;
+				if (!name || json_str_eq(entry_name, elen, eesc, name)) {
+					if (!entry_has_sha256(&p, digest, &matched))
+						return false;
+					if (matched)
+						return true;
+				} else if (!json_skip_value(&p, 2)) {
+					return false;
+				}
+				json_ws(&p);
+				if (*p == '}') {
+					p++;
+					break;
+				}
+				if (*p++ != ',')
+					return false;
+			}
+		} else if (!json_skip_value(&p, 1)) {
+			return false;
+		}
+		json_ws(&p);
+		if (*p == '}')
+			return false;
+		if (*p++ != ',')
+			return false;
+	}
+}
+
+/* `kind` NULL: as any image in `files`. A root is asked for as the root and a loader as the
  * loader (system-update does): the digest of one is no leave to stage it as the other. */
 static int allows(const char *state, const char *kind, const char *digest)
 {
 	static char manifest[RELEASE_ENVELOPE_MOST + 1];
-	char listed[80];
 	const char *name = kind ? image_named(kind) : NULL;
 
 	if (strlen(digest) != 64 || strspn(digest, "0123456789abcdef") != 64) {
@@ -1152,11 +1474,7 @@ static int allows(const char *state, const char *kind, const char *digest)
 	}
 	if (read_whole(state, "manifest", manifest, sizeof manifest) < 0)
 		return 1;
-	/* As the digest of an image and nothing else: a manifest has other text in it. */
-	snprintf(listed, sizeof listed, "\"sha256\": \"%s\"", digest);
-	if (name)
-		return listed_as(manifest, name, listed) ? 0 : 1;
-	return strstr(manifest, listed) ? 0 : 1;
+	return listed_in_files(manifest, name, digest) ? 0 : 1;
 }
 
 int main(int argc, char **argv)

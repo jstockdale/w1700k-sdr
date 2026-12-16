@@ -378,11 +378,18 @@ init/flash --bundle platform/build/images/w1700k-release-7.tar
 #### The first list, at the bench
 
 A first list has nothing before it to be checked against: it is sealed by a
-root key it names itself. What makes it the right list is a person. `init/bench
-key` prints the fingerprints of the list's `root` and `keys` keys and stops
-until you have held them to the record of how the keys were issued; then it
-types the list into the unit's serial console, where `system-update first`
-takes it. A unit takes a first list on its console and nowhere else.
+root key it names itself. What makes it the right list is either a pinned record
+checked by machine (`--pin LIST`) or a person. Without `--pin`, `init/bench
+key` prints the fingerprints of the list's keys and stops until you have held
+them to the record of how the keys were issued; then it types the list into
+the unit's serial console, where `system-update first` takes it. A unit takes
+a first list on its console and nowhere else.
+
+For a unit leaving the bench to ship, `init/bench ship --release ARCHIVE
+[--pin LIST] [--carry DIR] [--current STMT]` checks that the unit runs the
+release's images with no login key and no paperclip key, refuses to re-key an
+already-keyed unit, marks and keys it, seeds its release floor to that release
+(`system-update seed-release`), and optionally seeds its `current` statement.
 
 Before the list the unit gets a mark that it is keyed: `w1700k_keyed=1` in the
 stock boot loader's environment, which `init/bench key` sets at that loader's

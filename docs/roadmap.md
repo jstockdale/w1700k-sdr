@@ -69,30 +69,25 @@ installation, the first loader and the kernel image.
   scopes, takes only a release a release key of it sealed, and takes a new
   list only from a root or keys key of the one it holds (`init/sign`,
   `init/bench`, `seal/`). Whitehat Hardware's development keys are issued and
-  sign away from the build host, and their first list is sealed
-  (`seal/development/`). Open: no release sealed by those keys has been on a
-  unit yet, and no list of theirs, only throwaway ones; the unit checks the loader
-  against the manifest but not the root, which is its own, built on the host
-  from the release's, so the check waits for one root that fits every unit
-  (the item above); and nothing yet fetches the newest release and the
-  rotations for a host to hand to its unit.
-- **Keyed units, before one ships.** Found by review and not built:
+  sign away from the build host, and their lists are sealed
+  (`seal/development/`). Both the second loader and the uniform root are
+  verified against the release's manifest on the unit (`--as loader`,
+  `--as root`). Open: no release sealed by those keys has been run end to end
+  on a physical unit yet, only throwaway ones; and nothing yet fetches the
+  newest release archive and its rotations automatically for a host.
+- **Keyed units, before one ships.** Remaining items:
   - *What is current, published.* The statement of the newest list and
-    release is built and has been through a unit with the development keys:
-    a good one kept, one out of date said and stopping nothing, a stale copy
-    disregarded, and a unit shown a newer list refusing releases until given
-    it (`seal/README.md`). Not yet done: an address where statements are
-    published and the habit of sealing one each week; and all of it for the
-    production domain.
-  - *The first list, checked by machine.* The bench shows fingerprints and a
-    person compares them. For a unit that ships, the tool should hold the
-    list to a signed record of the keys issued, as an exact set.
-  - *A way to ship.* One step that installs a sealed release and no login
-    key, keys the unit, and sets its release number, so that none of it
-    depends on remembering a flag. Keying a unit again at the bench resets
-    its release number to 0, which is right for a unit being set up and a
-    way back to an old release for one that shipped: in this mode it must
-    not.
+    release is built and verified end to end (including matching the release
+    manifest's SHA-256 on equal release numbers). Not yet done: an address
+    where statements are published and the habit of sealing one each week;
+    and all of it for the production domain.
+  - *The first list, checked by machine, and a way to ship.* `init/bench key
+    --pin LIST` machine-checks the first list against a pinned record, and
+    `init/bench ship --release ARCHIVE --pin LIST [--current STMT]` verifies
+    the unit runs that release's images with no login or paperclip keys,
+    keys it (refusing to re-key an already-keyed unit), and seeds its
+    initial release floor (`system-update seed-release`). Still to validate
+    on a physical unit and connect to the production issuance record.
   - *Which list was the last.* A unit keeps its lists sealed and reads the
     one it holds by their seals, so nothing altered in its storage reads as a
     list. A file cut back to where an earlier list ended still reads as that

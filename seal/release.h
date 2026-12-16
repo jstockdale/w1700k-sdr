@@ -32,8 +32,8 @@
  * the `uenv` partition as a CRC-32 (little-endian) and then the variables. */
 #define KEYED_MARK "w1700k_keyed=1"
 #define STOCK_ENVIRONMENT 0x4000
-#define KEYS_MOST 8
+#define KEYS_MOST 16
 #define KEY_NAME_MOST 48
-#define LIST_MOST 1100
+#define LIST_MOST 2200
 
 #endif

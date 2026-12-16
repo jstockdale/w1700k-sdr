@@ -48,9 +48,9 @@ ROTATE_TOPIC = 'w1700k-sdr/rotate-keys'
 PRODUCT = 'w1700k-sdr'
 ENVELOPE_MOST = 16384
 RELEASE_MOST = 9007199254740991     # the highest number of a release
-KEYS_MOST = 8
+KEYS_MOST = 16
 KEY_NAME_MOST = 48
-LIST_MOST = 1100
+LIST_MOST = 2200
 SCOPES = ('root', 'keys', 'release', 'timestamp')
 EPOCH_MOST = 9999
 GENERATION_MOST = 1000000000
@@ -203,7 +203,7 @@ def parse_list(text):
     """The list in `text`, which is in its one form or is refused. `seal/release.c` reads
     the same bytes the same way: every byte printable or a line feed, one line feed at the end,
     `w1700k-sdr keys E.G` first (the epoch and the generation), then a key, two spaces, a
-    scope, two spaces and a name to a line. One to eight keys, none and no name twice, none of small order, a root among them."""
+    scope, two spaces and a name to a line. One to sixteen keys, none and no name twice, none of small order, a root among them."""
     if not 0 < len(text) <= LIST_MOST:
         raise Refused('it is not the size of a list')
     if any(byte != 0x0a and not 0x20 <= byte <= 0x7e for byte in text):

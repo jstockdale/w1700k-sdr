@@ -11,6 +11,7 @@
 #   system-update keys                  the list of keys this unit holds, as it is kept
 #   system-update rotate ENVELOPE       take a new list of keys, sealed by a key of the list held
 #   system-update first ENVELOPE        at the bench: give a marked unit that holds no list its first
+#   system-update seed-release ENVELOPE at the bench: set the release floor from a release this unit runs
 #   system-update unkey                 at the bench: forget the list
 #   system-update current ENVELOPE      keep a statement of what is current: the newest list
 #                                       and release there are, sealed by a timestamp key
@@ -380,6 +381,29 @@ unnote_release()	# what is staged on the owner's word comes from no release, and
 		fail "an earlier release's number could not be forgotten"
 }
 
+# When the other image (root beside loader, or loader beside root) is already staged, both
+# must belong to the same signed release, or both be unsigned: mixing them would either lose
+# the signed release's floor or stamp an unsigned image with a release's floor.
+# $1: existing request text; $2: field name of the other part (loader_new or update_new); $3: flag
+check_staged_release()
+{
+	other=$(field "$1" "$2")
+	[ -n "$other" ] || return 0
+	got=$(durable_read sh -c '[ ! -f "$1/release" ] || echo "release: $(cat "$1/release")"' sh "$STAGED") || exit 1
+	other_rel=$(printf '%s\n' "$got" | sed -n 's/^release: //p')
+	if [ "${3:-}" = --unsigned ]; then
+		[ -z "$other_rel" ] || fail "another part from release ${other_rel%% *} is already staged; " \
+			"cancel it first (system-update cancel) or stage both from that release"
+		return 0
+	fi
+	[ "$REGIME" = keyed ] || return 0
+	want_rel="$(verified) $(digest < "$STATE/manifest")"
+	[ -n "$other_rel" ] || fail "an unsigned part is already staged; cancel it first (system-update cancel) " \
+		"or stage both from one release"
+	[ "$other_rel" = "$want_rel" ] || fail "another part from release ${other_rel%% *} is already staged; " \
+		"cancel it first (system-update cancel) or stage both from one release"
+}
+
 # The request first, written out, and only then the images: the request is what the loader
 # acts on. Removed in whatever order the directory gave them, a power cut could leave the
 # request with a root already confirmed, and the next boot put the old root back.
@@ -507,6 +531,43 @@ first)
 	echo "system-update: this unit is keyed; its list is $said"
 	"$RELEASE" list --keys "$HELD.new"
 	;;
+seed-release)
+	envelope=${2:-}
+	[ -f "$envelope" ] || fail "usage: system-update seed-release ENVELOPE"
+	at_the_bench "setting a unit's initial release"
+	alone
+	rm -rf "$STATE"
+	look
+	[ "$REGIME" != unkeyed ] || fail "this unit holds no list of keys; key it first (system-update first)"
+	[ "$REGIME" = keyed ] || lost
+	uninformed
+	number=$(floor) || exit 1
+	"$RELEASE" verify --keys "$HELD" --state "$STATE" --floor "$number" "$envelope" > /dev/null ||
+		fail "not a release this unit takes"
+	kept=$(settled) || exit 1
+	set -- $kept
+	if [ "$(verified)" = "${1:-}" ] && [ -n "${2:-}" ] && [ "$(digest < "$STATE/manifest")" != "$2" ]; then
+		rm -rf "$STATE"
+		fail "this is ANOTHER release $1 than the one this unit settled on: two were sealed under one number"
+	fi
+	seeded=$(verified)
+	"$RELEASE" allows --state "$STATE" --as root "$(running)" || {
+		rm -rf "$STATE"
+		fail "the running root is not the root listed in release $seeded"
+	}
+	if loader_starts_second; then
+		sec=$(second_loader)
+		[ -z "$sec" ] || "$RELEASE" allows --state "$STATE" --as loader "$sec" || {
+			rm -rf "$STATE"
+			fail "the installed second loader is not the loader listed in release $seeded"
+		}
+	fi
+	noted="$seeded $(digest < "$STATE/manifest")"
+	rm -rf "$STATE"
+	/usr/sbin/durable-run sh -c 'echo "$2" > "$1.part" && sync && mv "$1.part" "$1" && sync' \
+		sh "$FLOOR" "$noted" > /dev/null || fail "the release's number could not be kept"
+	echo "system-update: release floor set to $seeded"
+	;;
 unkey)
 	at_the_bench "unkeying a unit"
 	alone
@@ -529,6 +590,7 @@ stage)
 	permitted "$want" "${4:-}" "this root" root || fail "this unit takes releases: verify one first " \
 		"(system-update release), whose manifest lists this root; " \
 		"or pass --unsigned for a build of your own"
+	case ${4:-} in ''|--unsigned) ;; *) fail "usage: system-update stage IMAGE SHA256 [--unsigned]" ;; esac
 	root=$(volume rootfs)
 	sys=/sys/class/ubi/${root##*/}
 	room=$(($(cat "$sys/reserved_ebs") * $(cat "$sys/usable_eb_size")))
@@ -538,6 +600,7 @@ stage)
 	[ "$old" != "$want" ] || { echo "system-update: this root already runs"; exit 0; }
 	request=$(request)
 	unwritten "$request" "not staged" root
+	check_staged_release "$request" loader_new "${4:-}"
 	/usr/sbin/durable-run sh -eu -c '
 		staged=$1 image=$2 want=$3 root=$4 old=$5 size=$6
 		mkdir -p "$staged"
@@ -582,6 +645,7 @@ stage-loader)
 	[ "$(second_loader)" != "$want" ] || { echo "system-update: this loader is already in place"; exit 0; }
 	request=$(request)
 	unwritten "$request" "not staged" loader
+	check_staged_release "$request" update_new "${4:-}"
 	/usr/sbin/durable-run sh -eu -c '
 		staged=$1 image=$2 want=$3 size=$4
 		mkdir -p "$staged"
@@ -643,7 +707,7 @@ cancel)
 *)
 	echo "usage: system-update status | release ENVELOPE | stage IMAGE SHA256 [--unsigned] |" >&2
 	echo "       stage-loader IMAGE SHA256 [--unsigned] | confirm | cancel |" >&2
-	echo "       keys | rotate ENVELOPE | first ENVELOPE | unkey | current ENVELOPE" >&2
+	echo "       keys | rotate ENVELOPE | first ENVELOPE | seed-release ENVELOPE | unkey | current ENVELOPE" >&2
 	exit 2
 	;;
 esac

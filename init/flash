@@ -62,7 +62,7 @@ def main():
     parser.add_argument('--no-login-key', action='store_true',
                         help='give the unit no login key and carry none across from a root that '
                              'had one built in: it takes one from its reset button alone (init/key)')
-    parser.add_argument('--current', metavar='WHERE', default=settings['current'],
+    parser.add_argument('--current', metavar='WHERE', default=None,
                         help='with --bundle or --ssh: the statement of what is current, a file or an '
                              'http(s) address; a keyed unit and its update are held to it')
     args = parser.parse_args()
@@ -79,14 +79,18 @@ def main():
     if args.ssh and (not (args.rootfs or args.loader) or args.system or args.fit or args.durable
                      or args.detect_only or args.no_boot):
         parser.error('--ssh updates the root or the loader: use it with --rootfs, --loader or both')
+    joint = bool(args.bundle or (args.ssh and args.loader and args.rootfs))
+    if args.current is not None and not joint:
+        parser.error('--current is only used with --bundle or --ssh (loader and root together)')
+    current = args.current if args.current is not None else settings['current']
     settings = session.settings_from(args)
     try:
         if args.detect_only:
             return update.detect(settings)
-        if args.bundle or (args.ssh and args.loader and args.rootfs):
+        if joint:
             return remote.run_joint(settings, args.unit, authorized_key=args.authorized_key,
                                     bundle_path=args.bundle, no_login_key=args.no_login_key,
-                                    unsigned=args.unsigned, current=args.current)
+                                    unsigned=args.unsigned, current=current)
         if args.ssh and args.loader:
             return remote.run_loader(settings, args.unit, authorized_key=args.authorized_key,
                                      unsigned=args.unsigned)

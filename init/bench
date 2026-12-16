@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""At the bench, on a unit's serial console: its list of keys.
+"""At the bench, on a unit's serial console: its list of keys and shipping checks.
 
-    init/bench key FIRST.wms2 [LATER.wms2 ...]     # give a unit that holds no list its first
-    init/bench key --carry DIR                     # the same, from every *.wms2 in DIR
+    init/bench key [--pin LIST] FIRST.wms2 [LATER.wms2 ...]
+    init/bench key [--pin LIST] --carry DIR        # the same, from every *.wms2 in DIR
+    init/bench ship --release ARCHIVE [--pin LIST] [--carry DIR] [--current STMT] [LIST.wms2 ...]
+                                                   # verify clean unit + release, key it, and seed its floor
     init/bench unkey                               # forget the list, and that there was one
     init/bench show                                # what the unit holds
 
@@ -34,7 +36,18 @@ def main():
     verbs = parser.add_subparsers(dest='verb', required=True)
     key = verbs.add_parser('key')
     key.add_argument('--carry', type=Path, metavar='DIR')
+    key.add_argument('--pin', type=Path, metavar='LIST',
+                     help='pinned first list (text or .wms2) to verify by machine instead of by eye')
     key.add_argument('lists', type=Path, nargs='*', metavar='LIST.wms2')
+    ship = verbs.add_parser('ship')
+    ship.add_argument('--release', type=Path, required=True, metavar='ARCHIVE',
+                      help='signed release archive installed on this unit; sets the initial release floor')
+    ship.add_argument('--carry', type=Path, metavar='DIR')
+    ship.add_argument('--pin', type=Path, metavar='LIST',
+                      help='pinned first list (text or .wms2) to verify by machine instead of by eye')
+    ship.add_argument('--current', type=Path, metavar='STATEMENT',
+                      help='optional sealed current statement to seed onto the unit')
+    ship.add_argument('lists', type=Path, nargs='*', metavar='LIST.wms2')
     verbs.add_parser('unkey')
     verbs.add_parser('show')
     args = parser.parse_args()
@@ -46,11 +59,23 @@ def main():
                 rotations = keying.in_order(path.read_bytes() for path in paths)
             except (OSError, seal.Refused) as error:
                 raise StepFailed(f'not a sealed list of keys: {error}') from None
-            return keying.key(settings, rotations)
+            pin = keying.read_pin(args.pin) if args.pin else None
+            return keying.key(settings, rotations, pin=pin)
+        if args.verb == 'ship':
+            paths = list(args.lists) + (sorted(args.carry.glob('*.wms2')) if args.carry else [])
+            rotations = None
+            if paths:
+                try:
+                    rotations = keying.in_order(path.read_bytes() for path in paths)
+                except (OSError, seal.Refused) as error:
+                    raise StepFailed(f'not a sealed list of keys: {error}') from None
+            pin = keying.read_pin(args.pin) if args.pin else None
+            current_data = args.current.read_bytes() if args.current else None
+            return keying.ship(settings, args.release, rotations=rotations, pin=pin, current_data=current_data)
         if args.verb == 'unkey':
             return keying.unkey(settings)
         return keying.show(settings)
-    except (StepFailed, RuntimeError) as error:
+    except (StepFailed, RuntimeError, OSError) as error:
         sys.exit(f'bench: {error}')
     except KeyboardInterrupt:
         sys.exit('bench: interrupted')

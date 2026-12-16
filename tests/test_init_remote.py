@@ -1140,9 +1140,14 @@ class WhatIsCurrent(Releases):
         self.held = keys_list(1, *USUAL, self.NOW)
         self.clock = int(time.time() * 1000)
 
-    def statement(self, number, keys=None, release=4, manifest='ab' * 32, sealed=-60_000, good_for=86_400_000, by=11):
+    def statement(self, number, keys=None, release=4, manifest='ab' * 32, sealed=-60_000, good_for=86_400_000, by=11,
+                  archive=None):
         """A statement in a file: `keys` is current (default: the unit's list), sealed `sealed` ms
-        from now and good for `good_for` ms from then."""
+        from now and good for `good_for` ms from then. Given `archive`, names its release and manifest."""
+        if archive is not None:
+            _, _, sealed_manifest = bundle.read_release(archive)
+            release = int.from_bytes(sealed_manifest[22:30], 'little')
+            manifest = hashlib.sha256(seal.body_of(sealed_manifest)).hexdigest()
         text = seal.format_statement(number, 'development', keys or self.held, release, manifest if release else None,
                                      self.clock + sealed, self.clock + sealed + good_for)
         path = self.work / f'current-{number}.wms2'
@@ -1151,7 +1156,8 @@ class WhatIsCurrent(Releases):
 
     def test_a_good_statement_is_said_shown_to_the_unit_and_the_update_goes_on(self):
         unit = ReleaseUnit(self.held)
-        self.assertEqual(self.run_update(unit, self.release(4), current=self.statement(7)), 0)
+        archive = self.release(4)
+        self.assertEqual(self.run_update(unit, archive, current=self.statement(7, archive=archive)), 0)
         self.assertIn('current: list 1.1, release 4 (statement 7', self.said())
         self.assertNotIn('CURRENT:', self.said())
         self.assertEqual(unit.statement.number, 7, 'the unit keeps it')
@@ -1160,8 +1166,10 @@ class WhatIsCurrent(Releases):
 
     def test_a_unit_that_keeps_this_statement_is_not_shown_it_again(self):
         unit = ReleaseUnit(self.held)
-        unit.statement = seal.read_statement(self.held, self.statement(7).read_bytes())[0]
-        self.assertEqual(self.run_update(unit, self.release(4), current=self.statement(7)), 0)
+        archive = self.release(4)
+        stmt = self.statement(7, archive=archive)
+        unit.statement = seal.read_statement(self.held, stmt.read_bytes())[0]
+        self.assertEqual(self.run_update(unit, archive, current=stmt), 0)
         self.assertNotIn('current', self.verbs(unit))
         self.assertNotIn('CURRENT:', self.said())
         self.assertIn('current: list 1.1, release 4 (statement 7', self.said())
@@ -1206,10 +1214,19 @@ class WhatIsCurrent(Releases):
         with self.assertRaisesRegex(StepFailed, 'the archive is release 4, and release 6 is current'):
             self.run_update(unit, self.release(4), current=self.statement(7, release=6))
         self.assertEqual((unit.staged, unit.lstaged, unit.running), ('', '', OLD))
-        self.assertEqual(self.run_update(unit, self.release(6), current=self.statement(8, release=6)), 0)
+        rel6 = self.release(6)
+        self.assertEqual(self.run_update(unit, rel6, current=self.statement(8, archive=rel6)), 0)
         unit = ReleaseUnit(self.held)
         self.assertEqual(self.run_update(unit, self.release(9), current=self.statement(7, release=6)), 0,
                          'a release newer than the statement knows of is no older than current')
+        self.assertIn('newer than release 6', self.said())
+
+    def test_another_release_under_the_current_number_is_not_sent(self):
+        unit = ReleaseUnit(self.held)
+        rel4 = self.release(4)
+        with self.assertRaisesRegex(StepFailed, 'ANOTHER release 4 than the one the statement of what is current names'):
+            self.run_update(unit, rel4, current=self.statement(7, release=4, manifest='cd' * 32))
+        self.assertEqual((unit.staged, unit.lstaged, unit.running), ('', '', OLD))
 
     def test_a_unit_whose_list_is_superseded_is_given_the_list_or_nothing(self):
         newer = keys_list(2, *USUAL[:2], (3, 'release', 'stranger'), self.NOW)     # the primary key is dropped
@@ -1222,8 +1239,8 @@ class WhatIsCurrent(Releases):
         self.assertEqual(code, 1)
         # A release that carries the list brings the unit up to it, and is judged by the new keys.
         turn = self.turn(newer, 6)
-        self.assertEqual(self.run_update(unit, self.release(5, self.sign_stranger, [turn]),
-                                         current=self.statement(8, newer, release=5)), 0)
+        rel5 = self.release(5, self.sign_stranger, [turn])
+        self.assertEqual(self.run_update(unit, rel5, current=self.statement(8, newer, archive=rel5)), 0)
         self.assertEqual((unit.held.label, unit.floor, unit.now()), ('1.2', 5, 'current'))
 
     def test_a_build_of_the_owners_goes_to_a_superseded_unit_on_the_owners_word(self):
@@ -1310,6 +1327,13 @@ class WhatIsCurrent(Releases):
         big.write_bytes(bytes(remote.STATEMENT_MOST + 1))
         self.assertIn('not a statement', remote.fetch_statement(big)[1])
         self.assertIsNone(remote.fetch_statement(self.work / 'nothing-here')[0])
+
+    def test_flash_cli_rejects_explicit_current_for_single_part_modes(self):
+        import subprocess
+        result = subprocess.run([sys.executable, str(ROOT / 'init/flash'), '--rootfs', '--ssh',
+                                 '--current', '/tmp/current.wms2'], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('--current is only used with --bundle or --ssh', result.stderr)
 
 
 if __name__ == '__main__':

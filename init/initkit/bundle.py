@@ -54,9 +54,14 @@ def read_release(path):
             if any(m.size > LIMIT for m in members.values()):
                 raise StepFailed(f'{path}: a member is larger than any image of a unit')
             data = {name: archive.extractfile(member).read() for name, member in members.items()}
-            carried = {m.name[len('keys/'):-len('.wms2')]: hashlib.sha256(archive.extractfile(m).read()).hexdigest()
-                       for m in archive.getmembers() if ROTATION.fullmatch(m.name) and m.isfile()
-                       and m.size <= seal.ENVELOPE_MOST}
+            carried = {}
+            for m in archive.getmembers():
+                if not ROTATION.fullmatch(m.name):
+                    continue
+                label = m.name[len('keys/'):-len('.wms2')]
+                if not m.isfile() or m.size > seal.ENVELOPE_MOST or label in carried:
+                    raise StepFailed(f'{path}: {m.name} is not a sealed list of keys, or is there twice')
+                carried[label] = hashlib.sha256(archive.extractfile(m).read()).hexdigest()
     except (OSError, tarfile.TarError) as error:
         raise StepFailed(f'{path} cannot be read as an update archive: {error}') from None
     sealed, text = data.pop(SEALED, None), data.pop('manifest.json')
@@ -73,8 +78,8 @@ def read_release(path):
         if set(listed) != set(data) or set(manifest) - FIELDS:
             raise StepFailed(f'{path}: its manifest lists {sorted(listed)} and has {sorted(set(manifest) - FIELDS)} '
                              f'besides; an archive lists the images it holds ({sorted(data)}) and nothing else')
-        if 'rotations' in manifest and manifest['rotations'] != carried:
-            raise StepFailed(f'{path}: its manifest names the rotations {sorted(manifest["rotations"])} and it '
+        if not isinstance(manifest.get('rotations', {}), dict) or manifest.get('rotations', {}) != carried:
+            raise StepFailed(f'{path}: its manifest names the rotations {sorted(manifest.get("rotations", {}))} and it '
                              f'carries {sorted(carried)}, or not those: one was added, taken away or changed')
         partitions = {name: tuple(span) for name, span in manifest['partitions'].items()}
         if manifest['format'] != FORMAT:

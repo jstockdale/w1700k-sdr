@@ -262,8 +262,9 @@ class Envelope(unittest.TestCase):
         self.assertEqual(tuple(re.search(r'scope_names\[SCOPES\] = \{ ([^}]+) \}', code).group(1)
                                .replace('"', '').split(', ')), seal.SCOPES)
         # The longest list there can be is a list.
-        longest = seal.format_list((seal.EPOCH_MOST, seal.GENERATION_MOST), [(signing(n)[0], 'release' if n > 1 else 'root', 'n' * 47 + str(n))
-                                                          for n in range(1, 9)])
+        longest = seal.format_list((seal.EPOCH_MOST, seal.GENERATION_MOST),
+                                   [(signing(n)[0], 'release' if n > 1 else 'root', 'n' * 46 + f'{n:02d}')
+                                    for n in range(1, seal.KEYS_MOST + 1)])
         self.assertLessEqual(len(longest), seal.LIST_MOST)
 
     def test_a_release_opens_with_any_of_the_keys(self):
@@ -337,18 +338,18 @@ def list_cases():
     good = a_list(1).decode()
     root, keys, primary, spare = (line for line in good.splitlines()[1:])
     head = 'w1700k-sdr keys 1.1\n'
-    other = [signing(number)[0].hex() for number in range(10, 20)]
+    other = [signing(number)[0].hex() for number in range(10, 30)]
     small = sorted(seal._SMALL)
     yield 'the usual list', good, True
     yield 'a root alone', head + root + '\n', True
     yield 'no release key: a freeze', head + root + '\n' + keys + '\n', True
     yield 'two roots', head + root + '\n' + f'{other[0]}  root  second-root\n', True
-    yield 'eight keys', head + root + '\n' + ''.join(f'{key}  release  r{n}\n' for n, key in enumerate(other[:7])), True
+    yield 'sixteen keys', head + root + '\n' + ''.join(f'{key}  release  r{n}\n' for n, key in enumerate(other[:15])), True
     yield 'a name of 48', head + root + '\n' + f'{other[0]}  release  {"a" * 48}\n', True
     yield 'the last list there can be', good.replace('keys 1.1\n', 'keys 9999.1000000000\n'), True
     yield 'a later epoch', good.replace('keys 1.1\n', 'keys 12.7\n'), True
     yield 'a key that only tells a host what is current', good + f'{other[0]}  timestamp  current\n', True
-    yield 'nine keys', head + root + '\n' + ''.join(f'{key}  release  r{n}\n' for n, key in enumerate(other[:8])), False
+    yield 'seventeen keys', head + root + '\n' + ''.join(f'{key}  release  r{n}\n' for n, key in enumerate(other[:16])), False
     yield 'no key', head, False
     yield 'no root', head + keys + '\n' + primary + '\n', False
     yield 'nothing', '', False
@@ -619,6 +620,11 @@ class Verifier(Built):
         files = {'w1700k-loader-b.itb': {'sha256': 'ab' * 32, 'bytes': 3}, 'rootfs.squashfs': {'sha256': 'cd' * 32, 'bytes': 4}}
         for name, text in (('as images.py writes it', json.dumps({'format': 1, 'files': files}, indent=1)),
                            ('on one line', json.dumps({'format': 1, 'files': files})),
+                           ('compact JSON without spaces', json.dumps({'format': 1, 'files': files}, separators=(',', ':'))),
+                           ('extra whitespace and bytes first',
+                            '{"format":1,"note":{"rootfs.squashfs":{"sha256":"' + 'ef' * 32 + '"}},"files":{\n'
+                            '  "rootfs.squashfs" : { "bytes" : 4 , "sha256" : "' + 'cd' * 32 + '" } ,\n'
+                            '  "w1700k-loader-b.itb" : { "sha256" : "' + 'ab' * 32 + '" , "bytes" : 3 }\n}}'),
                            ('the root first', json.dumps({'format': 1, 'files': dict(reversed(files.items()))}, indent=1))):
             with self.subTest(name):
                 self.assertEqual(self.verify(seal.seal(text.encode(), 5, self.sign)).returncode, 0)
@@ -627,6 +633,7 @@ class Verifier(Built):
                 self.assertEqual(self.run_it('allows', '--as', 'root', 'ab' * 32).returncode, 1, 'the loader, as the root')
                 self.assertEqual(self.run_it('allows', '--as', 'loader', 'cd' * 32).returncode, 1, 'the root, as the loader')
                 self.assertEqual(self.run_it('allows', '--as', 'root', 'ef' * 32).returncode, 1)
+                self.assertEqual(self.run_it('allows', 'ef' * 32).returncode, 1, 'outside files is not an image')
                 self.assertEqual(self.run_it('allows', 'ab' * 32).returncode, 0, 'asked as nothing: as any image')
                 self.assertEqual(self.run_it('allows', '--as', 'kernel', 'ab' * 32).returncode, 2)
 
@@ -1250,6 +1257,15 @@ class Statements(Built):
         self.assertEqual(self.said(), (0, dict(self.said()[1], standing='current')))
         self.assertEqual(self.take(statement(8, a_list((2, 1), WITH_NOW)))[0], 'taken')
         self.assertEqual(self.said()[1]['standing'], 'behind')
+
+    def test_a_statement_naming_another_list_under_the_held_stamp_says_another_directly(self):
+        other = a_list(2, WITH_NOW[:2] + ((STRANGER, 'release'), (NOW_KEY, 'timestamp')))
+        outcome, said = self.take(statement(7, other))
+        self.assertEqual(outcome, 'taken')
+        self.assertIn('standing=another', said)
+        status, kept = self.said()
+        self.assertEqual(status, 0)
+        self.assertEqual(kept['standing'], 'another')
 
     def test_a_statement_that_names_an_older_list_says_nothing(self):
         envelope = statement(7, a_list(1, WITH_NOW))
@@ -1936,6 +1952,65 @@ esac
         self.assertEqual(self.give('rotate', rotation(a_list(3), KEYS_KEY)).returncode, 0)
         self.assertEqual(self.release(7).returncode, 0)
 
+    def test_stage_refuses_unknown_fourth_argument_and_mixed_signed_unsigned_or_cross_release(self):
+        self.release(7)
+        bad = self.stage('stage', NEW_ROOT, '--unsign')
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn('usage: system-update stage', bad.stderr)
+        # Signed loader staged; unsigned root beside it is refused so release floor is not lost.
+        self.assertEqual(self.stage('stage-loader', LOADER_IMAGE).returncode, 0)
+        mixed = self.stage('stage', NEW_ROOT, '--unsigned')
+        self.assertEqual(mixed.returncode, 1)
+        self.assertIn('release 7 is already staged', mixed.stderr)
+        # Different signed release root beside release 7 loader is refused too.
+        self.assertEqual(self.release(8).returncode, 0)
+        cross = self.stage('stage', NEW_ROOT)
+        self.assertEqual(cross.returncode, 1)
+        self.assertIn('release 7 is already staged', cross.stderr)
+        # Same release root beside release 7 loader succeeds.
+        self.assertEqual(self.release(7).returncode, 0)
+        self.assertEqual(self.stage('stage', NEW_ROOT).returncode, 0)
+        self.assertEqual(self.update('cancel').returncode, 0)
+        # Unsigned loader staged; signed root beside it is refused.
+        self.assertEqual(self.stage('stage-loader', OTHER_LOADER, '--unsigned').returncode, 0)
+        self.assertEqual(self.release(7).returncode, 0)
+        mixed2 = self.stage('stage', NEW_ROOT)
+        self.assertEqual(mixed2.returncode, 1)
+        self.assertIn('an unsigned part is already staged', mixed2.stderr)
+
+    def test_seed_release_sets_initial_floor_at_the_bench_only_for_what_runs(self):
+        path = self.dir / 'rel7.tar'
+        sealed = bundle.sign(self.archive, path, 7, self.sign)
+        env = self.dir / 'work/rel7.wms2'
+        env.write_bytes(sealed)
+        # Refused off the serial console.
+        off = self.update('seed-release', env)
+        self.assertEqual(off.returncode, 1)
+        self.assertIn('serial console', off.stderr)
+        # At the bench, refused while running root differs from release 7's root.
+        self.at_the_bench()
+        wrong_root = self.update('seed-release', env)
+        self.assertEqual(wrong_root.returncode, 1)
+        self.assertIn('running root is not the root listed', wrong_root.stderr)
+        self.assertEqual(self.state_of()['release'], '0')
+        # Once the unit runs release 7's root (and matching or absent second loader), floor is seeded.
+        (self.dir / 'dev/ubi0_1').write_bytes(NEW_ROOT)
+        ok = self.update('seed-release', env)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn('release floor set to 7', ok.stdout)
+        state = self.state_of()
+        self.assertEqual(state['release'], '7')
+        self.assertEqual(state['release_manifest'], hashlib.sha256(seal.body_of(sealed)).hexdigest())
+        self.assertEqual(state['release_verified'], '', 'RAM verification state is cleared after seeding')
+        # Mismatched second loader is refused.
+        (self.dir / 'second').write_text(hashlib.sha256(OTHER_LOADER).hexdigest())
+        rel8 = self.dir / 'work/rel8.wms2'
+        rel8.write_bytes(bundle.sign(self.archive, self.dir / 'rel8.tar', 8, self.sign))
+        bad_loader = self.update('seed-release', rel8)
+        self.assertEqual(bad_loader.returncode, 1)
+        self.assertIn('second loader is not the loader listed', bad_loader.stderr)
+        self.assertEqual(self.state_of()['release'], '7')
+
 
 @unittest.skipUnless(shutil.which(CC), 'no C compiler')
 class Current(Scripted):
@@ -2077,7 +2152,10 @@ class LocalConsole:
 
     def must_run(self, line, **options):
         self.typed.append(line)
-        line = line.replace('/tmp/', f'{self.directory}/').replace('/usr/sbin/system-update', f'sh {self.script}')
+        line = (line.replace('/tmp/', f'{self.directory}/')
+                    .replace('/usr/sbin/system-update', f'sh {self.script}')
+                    .replace('/usr/sbin/w1700k-login', f'sh {self.directory}/fake-login')
+                    .replace('/usr/sbin/w1700k-keyslot', f'sh {self.directory}/fake-keyslot'))
         result = subprocess.run(['sh', '-c', line], capture_output=True, text=True)
         return line + '\n' + result.stdout + result.stderr
 
@@ -2190,6 +2268,63 @@ class Bench(Scripted):
         self.assertEqual(self.marks, [True, False], 'the mark went on first and came off last')
         self.assertEqual(self.kinds(), ('unkeyed', 'none', '', '0'))
 
+    def _fake_creds(self, login='0', slot='empty'):
+        (self.dir / 'fake-login').write_text(f'#!/bin/sh\necho "login={login}"\necho "loader=handed"\n')
+        (self.dir / 'fake-keyslot').write_text(f'#!/bin/sh\necho "slot={slot}"\necho "persist=1"\n')
+
+    def test_key_with_machine_pin_verifies_without_prompt_and_refuses_mismatch(self):
+        first = rotation(a_list(1), ROOT_KEY)
+        pin = self.dir / 'pin.txt'
+        pin.write_bytes(a_list(1))
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(keying.key(None, [first], ask=self.answer('no'), pin=keying.read_pin(pin)), 0)
+        self.assertEqual(self.asked, [], 'pinned first list does not rely on eyeballing')
+        self.assertIn('matches pinned record', said.getvalue())
+        self.assertEqual(self.kinds(), ('keyed', 'good', '1.1', '2'))
+        # Mismatched pin stops before touching the unit.
+        self.unkeyed()
+        self.console.typed.clear()
+        wrong = self.dir / 'wrong.txt'
+        wrong.write_bytes(a_list(1, ((NEW_ROOT_KEY, 'root'),)))
+        with self.assertRaisesRegex(StepFailed, 'does not match the pinned list'):
+            keying.key(None, [first], ask=self.answer('yes'), pin=keying.read_pin(wrong))
+        self.assertEqual(self.console.typed, [])
+
+    def test_ship_checks_unit_keys_it_and_seeds_floor_and_current(self):
+        self._fake_creds(login='0', slot='empty')
+        first_text = a_list(1, WITH_NOW)
+        turns = [rotation(first_text, ROOT_KEY)]
+        rel_path = self.dir / 'ship-rel-9.tar'
+        sealed = bundle.sign(self.archive, rel_path, 9, self.sign, carried=turns)
+        pin = self.dir / 'pin.wms2'
+        pin.write_bytes(turns[0])
+        stmt_text = seal.format_statement(3, 'production', seal.parse_list(first_text), 9,
+                                          hashlib.sha256(seal.body_of(sealed)).hexdigest(), 1000, 2000)
+        stmt = seal.seal_statement(stmt_text, signing(NOW_KEY)[1])
+        # Refused when running root does not match the release.
+        with self.assertRaisesRegex(StepFailed, 'not release 9\'s root'):
+            keying.ship(None, rel_path, pin=keying.read_pin(pin), current_data=stmt)
+        # Match running root, but leave a login key on the unit: refused.
+        (self.dir / 'dev/ubi0_1').write_bytes(NEW_ROOT)
+        self._fake_creds(login='1', slot='empty')
+        with self.assertRaisesRegex(StepFailed, 'still holds login keys'):
+            keying.ship(None, rel_path, pin=keying.read_pin(pin), current_data=stmt)
+        # Clear login key, leave a paperclip key: refused.
+        self._fake_creds(login='0', slot='on')
+        with self.assertRaisesRegex(StepFailed, 'still holds a paperclip key'):
+            keying.ship(None, rel_path, pin=keying.read_pin(pin), current_data=stmt)
+        # Clean unit: succeeds, keys it, seeds release floor 9 and statement 3.
+        self._fake_creds(login='0', slot='empty')
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(keying.ship(None, rel_path, pin=keying.read_pin(pin), current_data=stmt), 0)
+        self.assertIn('ready to ship: list 1.1, release floor 9', said.getvalue())
+        state = self.state_of()
+        self.assertEqual((state['keys'], state['key_generation'], state['release'], state['current_statement']),
+                         ('keyed', '1.1', '9', '3'))
+        # Re-running ship on an already-keyed unit is refused (never resets its floor).
+        with self.assertRaisesRegex(StepFailed, 'refusing to re-key a keyed unit'):
+            keying.ship(None, rel_path, pin=keying.read_pin(pin), current_data=stmt)
+
 
 class Archive(unittest.TestCase):
     def setUp(self):
@@ -2289,6 +2424,21 @@ class Archive(unittest.TestCase):
             bundle.rotations(copy('misnamed.tar', [('keys/1.3.wms2', turns[1])]))
         with self.assertRaisesRegex(StepFailed, 'not a sealed list'):
             bundle.rotations(copy('garbage.tar', [('keys/1.4.wms2', b'WMS2 and then nothing')]))
+        # An archive signed without carried rotations refuses any rotation smuggled into it.
+        no_rot = self.dir / 'no-rotations.tar'
+        bundle.sign(self.plain, no_rot, 5, self.sign)
+        smuggled = self.dir / 'smuggled.tar'
+        with tarfile.open(no_rot, 'r:') as src, tarfile.open(smuggled, 'w', format=tarfile.USTAR_FORMAT) as dst:
+            for member in src.getmembers():
+                dst.addfile(member, src.extractfile(member))
+            info = tarfile.TarInfo('keys/1.1.wms2')
+            info.size = len(turns[0])
+            dst.addfile(info, io.BytesIO(turns[0]))
+        with self.assertRaisesRegex(StepFailed, 'one was added, taken away or changed'):
+            bundle.read_release(smuggled)
+        # Duplicate rotation members are also refused directly by read_release.
+        with self.assertRaisesRegex(StepFailed, 'is not a sealed list of keys, or is there twice'):
+            bundle.read_release(copy('dup-rot.tar', [('keys/1.2.wms2', turns[1])]))
 
     def test_a_release_carries_the_rotations_so_far_as_they_are(self):
         second = a_list(2, USUAL[:3])

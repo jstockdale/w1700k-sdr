@@ -95,7 +95,7 @@ gives both the same lists):
 - then one key to a line: 64 lowercase hex digits (an Ed25519 public key), two
   spaces, the scope, two spaces, a name of 1 to 48 lowercase letters, digits
   and hyphens;
-- one to eight keys, no key and no name twice, no key of small order (a
+- one to sixteen keys, no key and no name twice, no key of small order (a
   signature under such a key verifies for any message), and at least one
   `root` key.
 
@@ -216,10 +216,8 @@ What this does not do: firmware runs as root on a unit, so a unit that has
 installed a thief's release is the thief's, list and all. The list protects
 the units that have not. And if a `root` key is stolen, whoever holds it can
 start the next epoch with a list of their own; a unit takes whichever it is
-given first. Nothing here tells a unit, or its host, that a list or a release
-it has not been given exists: that takes a statement of what is current,
-sealed and dated, which the `timestamp` scope is kept for and which is not
-built yet.
+given first. A statement of what is current (`w1700k-release current`, above)
+closes the withholding gap once a unit meets a host that does not withhold.
 
 ## The program
 
@@ -227,6 +225,9 @@ built yet.
 w1700k-release verify [--keys FILE] [--state DIR] [--floor N] ENVELOPE
 w1700k-release rotate [--keys FILE] [--first] --out FILE ENVELOPE
 w1700k-release list [--keys FILE]
+w1700k-release text [--keys FILE]
+w1700k-release current [--keys FILE] [--statement KEPT] --out FILE ENVELOPE
+w1700k-release statement [--keys FILE] KEPT
 w1700k-release mark --environment FILE
 w1700k-release allows [--state DIR] [--as root|loader] SHA256
 w1700k-release number [--state DIR]

@@ -223,7 +223,8 @@ def fetch_statement(where, opener=urllib.request.urlopen):
     return data, None
 
 
-def consult(link, state, where, terms, archive_release=None, now_ms=None, fetch=fetch_statement):
+def consult(link, state, where, terms, archive_release=None, now_ms=None, fetch=fetch_statement,
+            archive_manifest=None):
     """Hold a keyed unit and its update to the statement of what is current found at `where`.
 
     A unit takes the newest list and release it is given, so somebody who keeps a list from it
@@ -280,20 +281,27 @@ def consult(link, state, where, terms, archive_release=None, now_ms=None, fetch=
           + f' (statement {statement.number}, sealed {stamp(statement.sealed_ms)} by {by.name}, good until '
           f'{stamp(statement.until_ms)})')
     # The unit keeps the newest it is shown, whatever its dates: it has no clock to hold them to.
+    kept_on_unit = False
     if 'current' in state and kept < statement.number:
         code, text = link.call(f'cat > {STATEMENT_STAGING}', data=data)
         if code == 0:
             code, text = tool(link, 'current', STATEMENT_STAGING)
         if code:
             say(f'the unit did not keep the statement: {text.strip()[-200:]}')
+        else:
+            kept_on_unit = True
     now = int(time.time() * 1000) if now_ms is None else now_ms
     if now >= statement.until_ms:
+        note = (' (the unit still kept this statement and will refuse releases until given list '
+                f'{statement.label})' if kept_on_unit and standing == 'behind' else '')
         say(f'THE STATEMENT IS OUT OF DATE: it was good until {stamp(statement.until_ms)}. What it says is not '
-            'held against this update')
+            f'held against this update{note}')
         return
     if statement.sealed_ms > now + CLOCK_SLACK_MS:
+        note = (' (the unit still kept this statement and will refuse releases until given list '
+                f'{statement.label})' if kept_on_unit and standing == 'behind' else '')
         say(f'the statement says it was sealed {stamp(statement.sealed_ms)}, which this host\'s clock has not '
-            'reached: THE CLOCK OR THE STATEMENT IS WRONG. What it says is not held against this update')
+            f'reached: THE CLOCK OR THE STATEMENT IS WRONG. What it says is not held against this update{note}')
         return
     if terms != 'release':
         if standing == 'behind':
@@ -307,6 +315,14 @@ def consult(link, state, where, terms, archive_release=None, now_ms=None, fetch=
     if archive_release is not None and archive_release < statement.release:
         raise StepFailed(f'the archive is release {archive_release}, and release {statement.release} is current. '
                          'Use the current release')
+    if (statement.release and archive_release == statement.release
+            and archive_manifest is not None and archive_manifest != statement.manifest_sha256):
+        raise StepFailed(f'the archive is ANOTHER release {archive_release} than the one the statement of what is '
+                         f'current names (manifest {archive_manifest[:12]} vs {statement.manifest_sha256[:12]}): '
+                         'two were sealed under one number')
+    if statement.release and archive_release is not None and archive_release > statement.release:
+        say(f'the archive is release {archive_release}, newer than release {statement.release} named by the '
+            'statement of what is current')
 
 
 def admit(link, state, sealed=None, unsigned=False):
@@ -515,7 +531,9 @@ def run_joint(settings, serial=None, authorized_key=None, bundle_path=None, link
           f'{state["second_loader"][:12] or "absent"}')
     state = catch_up(link, state, rotations)
     terms = admit(link, state, sealed, unsigned)
-    consult(link, state, current, terms, int.from_bytes(sealed[22:30], 'little') if sealed else None)
+    archive_release = int.from_bytes(sealed[22:30], 'little') if sealed else None
+    archive_manifest = hashlib.sha256(seal.body_of(sealed)).hexdigest() if sealed else None
+    consult(link, state, current, terms, archive_release, archive_manifest=archive_manifest)
     need_root, need_loader = state['running'] != root, state['second_loader'] != loader
     if no_login_key and need_root:
         check_paperclip_key(link)
