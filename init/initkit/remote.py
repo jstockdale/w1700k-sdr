@@ -258,21 +258,33 @@ def consult(link, state, where, terms, archive_release=None, now_ms=None, fetch=
     held = held_list(link)
     try:
         statement, by = seal.read_statement(held, data)
-        standing = seal.standing(held, statement)
     except seal.Refused as error:
         say(f'the statement at {where} SAYS NOTHING TO THIS UNIT: {error}. Going on without it')
         return
+    try:
+        standing = seal.standing(held, statement)
+    except seal.Refused as error:
+        if terms != 'release':
+            say(f'the statement at {where} {error}; this is a build of your own, which the unit takes on your word')
+            return
+        raise StepFailed(f'the statement at {where} {error}') from None
     if standing == 'older':
         say(f'the statement at {where} names list {statement.label}, older than the {held.label} this unit holds: '
             'it is OUT OF DATE and says nothing. Going on without it')
         return
-    kept = int(state.get('current_statement') or 0)
+    raw_kept = state.get('current_statement') or ''
+    if raw_kept and not raw_kept.isdigit():
+        raise StepFailed(f"the unit's current statement number does not read ({raw_kept!r}); cannot judge what is current")
+    kept = int(raw_kept) if raw_kept else 0
     if statement.number < kept:
         say(f'the statement at {where} is statement {statement.number}, and this unit keeps statement {kept}: it is '
             'AN OLDER ONE than the unit has been shown, and says nothing. Going on without it')
         return
-    if statement.number == kept and (statement.label, str(statement.release), str(statement.until_ms)) != (
-            state.get('current_list'), state.get('current_release'), state.get('current_until')):
+    if statement.number == kept and (
+            (statement.label, str(statement.release), str(statement.until_ms))
+            != (state.get('current_list'), state.get('current_release'), state.get('current_until'))
+            or (state.get('current_manifest') and statement.manifest_sha256 != state['current_manifest'])
+            or (state.get('current_sealed') and str(statement.sealed_ms) != state['current_sealed'])):
         say(f'the statement at {where} is ANOTHER statement {kept} than the one this unit keeps: two were sealed '
             'under one number. It says nothing. Going on without it')
         return
@@ -531,8 +543,8 @@ def run_joint(settings, serial=None, authorized_key=None, bundle_path=None, link
           f'{state["second_loader"][:12] or "absent"}')
     state = catch_up(link, state, rotations)
     terms = admit(link, state, sealed, unsigned)
-    archive_release = int.from_bytes(sealed[22:30], 'little') if sealed else None
-    archive_manifest = hashlib.sha256(seal.body_of(sealed)).hexdigest() if sealed else None
+    archive_release = seal.release_number(sealed) if terms == 'release' else None
+    archive_manifest = hashlib.sha256(seal.body_of(sealed)).hexdigest() if terms == 'release' else None
     consult(link, state, current, terms, archive_release, archive_manifest=archive_manifest)
     need_root, need_loader = state['running'] != root, state['second_loader'] != loader
     if no_login_key and need_root:
@@ -556,6 +568,7 @@ def run_joint(settings, serial=None, authorized_key=None, bundle_path=None, link
         keep_unit_keys(link, directory, loader_coming=need_loader, no_login_key=no_login_key)
     loader_flags, root_flags = present(link, terms, sealed)
 
+    staged_any = False
     for wanted, name, data, path, verb, flags in (
             (need_loader, 'loader', loader_data, LOADER_STAGING, 'stage-loader', loader_flags),
             (need_root, 'rootfs', root_data, STAGING, 'stage', root_flags)):
@@ -565,11 +578,17 @@ def run_joint(settings, serial=None, authorized_key=None, bundle_path=None, link
         print(f'  {name}: sending {len(data)} bytes')
         code, text = link.call(f'cat > {path}.part && mv {path}.part {path}', data=data, timeout=300)
         if code:
+            if staged_any:
+                try:
+                    cancel(link)
+                except StepFailed:
+                    pass
             raise StepFailed(f'the {name} image did not reach the unit: {text.strip()[-300:]}')
         code, text = tool(link, verb, path, hashlib.sha256(data).hexdigest(), *flags, timeout=600)
         if code:
             cancel(link)
             raise StepFailed(f'the unit did not stage the {name}: {text.strip()[-300:]}')
+        staged_any = True
     print('  staged; rebooting once, and the loader does the writing')
     link.call('reboot', timeout=20)
     if not wait(link, False, DOWN_SECONDS, clock, sleep):

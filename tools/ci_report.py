@@ -128,12 +128,26 @@ def summary(report, log):
     return '\n'.join(parts) + '\n'
 
 
+def unexpected_skips(report, patterns):
+    """Skipped tests whose reason matches any substring in `patterns` (case-insensitive)."""
+    if report is None or not patterns:
+        return []
+    low = [p.lower() for p in patterns]
+    return [(name, detail) for name, detail in named(report, ('skipped',))
+            if any(token in detail.lower() for token in low)]
+
+
 def main(argv):
-    if len(argv) not in (2, 3):
+    args = list(argv[1:])
+    forbid = [p for p in os.environ.get('CI_FAIL_ON_SKIP', '').split(',') if p]
+    while len(args) >= 2 and args[0] == '--fail-on-skip':
+        forbid.append(args[1])
+        args = args[2:]
+    if len(args) not in (1, 2):
         print(__doc__.strip().splitlines()[2].strip(), file=sys.stderr)
         return 2
-    log = Path(argv[1])
-    path = Path(argv[2]) if len(argv) == 3 else ROOT / 'tests/build/report.json'
+    log = Path(args[0])
+    path = Path(args[1]) if len(args) == 2 else ROOT / 'tests/build/report.json'
     text = log.read_text(errors='replace') if log.is_file() else ''
     try:
         report = json.loads(path.read_text())
@@ -145,6 +159,12 @@ def main(argv):
     if where:
         with open(where, 'a') as page:
             page.write(summary(report, text))
+    forbidden = unexpected_skips(report, forbid)
+    if forbidden:
+        print(f'::error title={value("unexpected skipped tests")}::'
+              + data(f'{len(forbidden)} skipped tests matched forbidden skip reasons ({", ".join(forbid)}): '
+                     + ', '.join(name for name, _ in forbidden[:10])))
+        return 1
     return 0
 
 

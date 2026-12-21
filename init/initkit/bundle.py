@@ -31,6 +31,7 @@ ROTATION = re.compile(r'keys/([1-9][0-9]{0,3})\.([1-9][0-9]{0,9})\.wms2')
 # that reads like the digest of an image.
 SOURCE = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})(?:-dirty)?|unknown')
 LIMIT = 64 << 20
+ROTATIONS_MOST = 64
 
 
 def read(path):
@@ -58,6 +59,8 @@ def read_release(path):
             for m in archive.getmembers():
                 if not ROTATION.fullmatch(m.name):
                     continue
+                if len(carried) >= ROTATIONS_MOST:
+                    raise StepFailed(f'{path}: carries more than {ROTATIONS_MOST} rotations')
                 label = m.name[len('keys/'):-len('.wms2')]
                 if not m.isfile() or m.size > seal.ENVELOPE_MOST or label in carried:
                     raise StepFailed(f'{path}: {m.name} is not a sealed list of keys, or is there twice')
@@ -103,6 +106,8 @@ def rotations(path):
             for member in archive.getmembers():
                 match = ROTATION.fullmatch(member.name)
                 if match:
+                    if len(found) >= ROTATIONS_MOST:
+                        raise StepFailed(f'{path}: carries more than {ROTATIONS_MOST} rotations')
                     stamp = int(match[1]), int(match[2])
                     if not member.isfile() or member.size > seal.ENVELOPE_MOST or stamp in found:
                         raise StepFailed(f'{path}: {member.name} is not a sealed list of keys, or is there twice')
@@ -134,11 +139,14 @@ def chain(envelopes, held=None):
 
 def _named(carried):
     """{the member a carried rotation goes in as: the rotation}."""
+    carried = list(carried)
+    if len(carried) > ROTATIONS_MOST:
+        raise StepFailed(f'an archive carries at most {ROTATIONS_MOST} rotations')
     try:
         names = {f'keys/{seal.parse_list(seal.body_of(envelope)).label}.wms2': envelope for envelope in carried}
     except seal.Refused as error:
         raise StepFailed(f'a rotation to carry is not a sealed list of keys: {error}') from None
-    if len(names) != len(list(carried)):
+    if len(names) != len(carried):
         raise StepFailed('two of the rotations to carry are one list')
     return names
 

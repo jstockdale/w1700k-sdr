@@ -5,6 +5,7 @@ or comes back on the old one."""
 import argparse
 import hashlib
 import io
+import os
 import tarfile
 from pathlib import Path
 import sys
@@ -808,6 +809,8 @@ class ReleaseUnit(JointUnit):
                                  + (f'current={self.now()}\ncurrent_statement={self.statement.number if self.statement else ""}\n'
                                     f'current_list={self.statement.label if self.statement else ""}\n'
                                     f'current_release={self.statement.release if self.statement else ""}\n'
+                                    f'current_manifest={self.statement.manifest_sha256 if self.statement else ""}\n'
+                                    f'current_sealed={self.statement.sealed_ms if self.statement else ""}\n'
                                     f'current_until={self.statement.until_ms if self.statement else ""}\n'
                                     if self.knows_statements else ''))
         if verb == 'current':
@@ -887,6 +890,8 @@ class Releases(RemoteJoint):
             self.stranger, self.sign_stranger = seal.signer(bytes((3,)) * 32)
             self.signers = {number: seal.signer(bytes((number,)) * 32)[1] for number in (1, 3, 5, 6, 8)}
         except seal.Refused as error:
+            if os.environ.get('W1700K_REQUIRE_CRYPTO') not in (None, '', '0'):
+                raise AssertionError(f'W1700K_REQUIRE_CRYPTO is set, but {error}') from None
             self.skipTest(str(error))
         self.held = keys_list(1, *USUAL)
         self.plain = self.work / 'w1700k-update.tar'
@@ -1146,7 +1151,7 @@ class WhatIsCurrent(Releases):
         from now and good for `good_for` ms from then. Given `archive`, names its release and manifest."""
         if archive is not None:
             _, _, sealed_manifest = bundle.read_release(archive)
-            release = int.from_bytes(sealed_manifest[22:30], 'little')
+            release = seal.release_number(sealed_manifest)
             manifest = hashlib.sha256(seal.body_of(sealed_manifest)).hexdigest()
         text = seal.format_statement(number, 'development', keys or self.held, release, manifest if release else None,
                                      self.clock + sealed, self.clock + sealed + good_for)
@@ -1200,7 +1205,9 @@ class WhatIsCurrent(Releases):
     def test_another_statement_under_the_number_the_unit_keeps_says_nothing(self):
         unit = ReleaseUnit(self.held)
         unit.statement = seal.read_statement(self.held, self.statement(7).read_bytes())[0]
-        for name, options in (('another release', {'release': 6}), ('other dates', {'good_for': 3_600_000})):
+        for name, options in (('another release', {'release': 6}), ('other dates', {'good_for': 3_600_000}),
+                              ('another manifest digest', {'manifest': 'cd' * 32}),
+                              ('another sealed timestamp', {'sealed': -30_000, 'good_for': 86_370_000})):
             with self.subTest(name):
                 self.printed.reset_mock()
                 (self.work / 'current-7.wms2').unlink()
@@ -1208,6 +1215,46 @@ class WhatIsCurrent(Releases):
                 self.assertIn('ANOTHER statement 7 than the one this unit keeps', self.said())
                 self.assertNotIn('current', self.verbs(unit))
                 self.assertEqual(unit.floor, 4)
+
+    def test_a_forked_statement_naming_another_list_under_the_held_stamp_hard_stops_releases(self):
+        forked_list = keys_list(1, *USUAL[:2], (3, 'release', 'stranger'), self.NOW)
+        forked_stmt = self.statement(7, forked_list)
+        unit = ReleaseUnit(self.held)
+        with self.assertRaisesRegex(StepFailed, 'ANOTHER list 1.1 than the one held: two lists were sealed as one'):
+            self.run_update(unit, self.release(4), current=forked_stmt)
+        self.assertEqual((unit.staged, unit.lstaged, unit.running), ('', '', OLD))
+        # Owner's explicit --unsigned build is warned loudly and not locked out.
+        self.printed.reset_mock()
+        self.assertEqual(self.run_update(unit, unsigned=True, current=forked_stmt), 0)
+        self.assertIn('ANOTHER list 1.1 than the one held', self.said())
+        self.assertEqual(unit.running, self.root)
+
+    def test_malformed_current_statement_number_in_unit_status_raises_step_failed(self):
+        unit = ReleaseUnit(self.held)
+        orig_call = unit.call
+
+        def corrupt_status(command, data=None, timeout=120):
+            code, text = orig_call(command, data, timeout)
+            if command.startswith('sh -s -- status'):
+                text = text.replace('current_statement=\n', 'current_statement=corrupt\n')
+            return code, text
+        unit.call = corrupt_status
+        with self.assertRaisesRegex(StepFailed, 'current statement number does not read'):
+            self.run_update(unit, self.release(4), current=self.statement(7))
+
+    def test_transfer_failure_after_staging_loader_cancels_the_staged_loader(self):
+        unit = ReleaseUnit(None)
+        orig_call = unit.call
+
+        def fail_root_transfer(command, data=None, timeout=120):
+            if f'cat > {remote.STAGING}.part' in command:
+                return 1, 'no space left on device'
+            return orig_call(command, data, timeout)
+        unit.call = fail_root_transfer
+        with self.assertRaisesRegex(StepFailed, 'the rootfs image did not reach the unit'):
+            self.run_update(unit, self.plain)
+        self.assertIn('cancel', self.verbs(unit))
+        self.assertEqual((unit.staged, unit.lstaged), ('', ''))
 
     def test_an_archive_older_than_the_current_release_is_not_sent(self):
         unit = ReleaseUnit(self.held)
@@ -1334,6 +1381,40 @@ class WhatIsCurrent(Releases):
                                  '--current', '/tmp/current.wms2'], capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('--current is only used with --bundle or --ssh', result.stderr)
+
+    def test_flash_cli_rejects_unsigned_on_serial_paths(self):
+        import subprocess
+        for flag in ('--rootfs', '--loader', '--system'):
+            with self.subTest(flag):
+                result = subprocess.run([sys.executable, str(ROOT / 'init/flash'), flag, '--unsigned'],
+                                        capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('--unsigned is only used over the network', result.stderr)
+
+    def test_ci_report_fails_on_forbidden_crypto_skips(self):
+        import json
+        import subprocess
+        log = self.work / 'check.log'
+        log.write_text('ok\n')
+        report_path = self.work / 'report.json'
+        report = {
+            'total': 1, 'seconds': 0.1, 'counts': {'passed': 0, 'failed': 0, 'error': 0, 'skipped': 1},
+            'modules': [{'name': 'test_release', 'about': '', 'seconds': 0.1,
+                         'counts': {'passed': 0, 'failed': 0, 'error': 0, 'skipped': 1},
+                         'tests': [{'group': 'Signing', 'name': 'test_x', 'outcome': 'skipped',
+                                    'detail': 'signing takes the Python package `cryptography` or PyNaCl',
+                                    'seconds': 0.0}]}],
+        }
+        report_path.write_text(json.dumps(report))
+        bad = subprocess.run([sys.executable, str(ROOT / 'tools/ci_report.py'),
+                              '--fail-on-skip', 'cryptography', str(log), str(report_path)],
+                             capture_output=True, text=True)
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn('unexpected skipped tests', bad.stdout)
+        ok = subprocess.run([sys.executable, str(ROOT / 'tools/ci_report.py'),
+                             '--fail-on-skip', 'some-other-reason', str(log), str(report_path)],
+                            capture_output=True, text=True)
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
 
 
 if __name__ == '__main__':

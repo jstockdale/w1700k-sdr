@@ -223,7 +223,7 @@ look()	# LIST: is the list held good, none or damaged? MARK. REGIME: unkeyed, ke
 	# lists and marks. A unit on such a root was never keyed, unless it carries a list or
 	# the mark all the same: then it is a keyed unit on a root that can judge nothing, and
 	# takes nothing sealed.
-	NOW=none NOW_statement= NOW_list= NOW_release= NOW_until=
+	NOW=none NOW_statement= NOW_list= NOW_release= NOW_manifest= NOW_sealed= NOW_until=
 	if [ ! -x "$RELEASE" ] || ! "$RELEASE" mark --environment /dev/null 2>&1 | grep -q 'stock environment'; then
 		LIST=none MARK=no
 		# Asked so that it answers either way: an answer that is neither is not "none".
@@ -262,12 +262,12 @@ look()	# LIST: is the list held good, none or damaged? MARK. REGIME: unkeyed, ke
 # first time a unit meets a host that does not withhold.
 told()
 {
-	NOW=none NOW_statement= NOW_list= NOW_release= NOW_until=
+	NOW=none NOW_statement= NOW_list= NOW_release= NOW_manifest= NOW_sealed= NOW_until=
 	[ "$LIST" = good ] && [ -e "$SEEN" ] || return 0
 	if said=$("$RELEASE" statement --keys "$HELD" "$SEEN" 2>/dev/null); then
 		for line in $said; do
 			case $line in
-			statement=* | list=* | release=* | until=* | standing=* | list_sha256=*) eval "NOW_${line%%=*}=\${line#*=}" ;;
+			statement=* | list=* | release=* | manifest=* | sealed=* | until=* | standing=* | list_sha256=*) eval "NOW_${line%%=*}=\${line#*=}" ;;
 			esac
 		done
 		NOW=$NOW_standing
@@ -367,18 +367,24 @@ permitted()	# may the image with digest $1 be staged, given the flag $2? $3 name
 	"$RELEASE" allows --state "$STATE" --as "$4" "$1"
 }
 
-note_release()	# beside what is staged: the release it comes from, for `confirm` to keep
+valid_release_note()	# is $1 a `<positive-number> <64-hex-digest>' staged release note?
 {
-	number=$(verified)
-	[ -n "$number" ] || return 0
-	/usr/sbin/durable-run sh -c 'echo "$2 $3" > "$1/release" && sync' sh "$STAGED" "$number" \
-		"$(digest < "$STATE/manifest")" > /dev/null || fail "the release's number could not be noted"
+	set -- $1
+	[ $# -eq 2 ] || return 1
+	case $1 in ''|0*|*[!0-9]*) return 1 ;; esac
+	[ "${#2}" -eq 64 ] || return 1
+	case $2 in *[!0-9a-f]*) return 1 ;; esac
+	return 0
 }
 
-unnote_release()	# what is staged on the owner's word comes from no release, and moves no floor
+staged_release_for()	# what goes in $STAGED/release for a stage with flag $1: `<num> <sha256>' or empty
 {
-	/usr/sbin/durable-run sh -c 'rm -f "$1/release" && sync' sh "$STAGED" > /dev/null ||
-		fail "an earlier release's number could not be forgotten"
+	if [ "${1:-}" = --unsigned ]; then
+		return 0
+	fi
+	number=$(verified)
+	[ -n "$number" ] || return 0
+	printf '%s %s\n' "$number" "$(digest < "$STATE/manifest")"
 }
 
 # When the other image (root beside loader, or loader beside root) is already staged, both
@@ -389,8 +395,14 @@ check_staged_release()
 {
 	other=$(field "$1" "$2")
 	[ -n "$other" ] || return 0
-	got=$(durable_read sh -c '[ ! -f "$1/release" ] || echo "release: $(cat "$1/release")"' sh "$STAGED") || exit 1
+	got=$(durable_read sh -c 'if [ -e "$1/release" ]; then echo "has_release=yes"; if [ -f "$1/release" ]; then echo "release: $(cat "$1/release")"; fi; else echo "has_release=no"; fi' sh "$STAGED") || exit 1
+	has_rel=$(printf '%s\n' "$got" | sed -n 's/^has_release=//p')
 	other_rel=$(printf '%s\n' "$got" | sed -n 's/^release: //p')
+	if [ "$has_rel" = yes ]; then
+		valid_release_note "$other_rel" || fail "the staged release note ($STAGED/release) does not read; cancel it first (system-update cancel)"
+	elif [ "$has_rel" != no ]; then
+		fail "the staged release note ($STAGED/release) could not be checked"
+	fi
 	if [ "${3:-}" = --unsigned ]; then
 		[ -z "$other_rel" ] || fail "another part from release ${other_rel%% *} is already staged; " \
 			"cancel it first (system-update cancel) or stage both from that release"
@@ -444,6 +456,8 @@ status)
 	echo "current_statement=$NOW_statement"
 	echo "current_list=$NOW_list"
 	echo "current_release=$NOW_release"
+	echo "current_manifest=$NOW_manifest"
+	echo "current_sealed=$NOW_sealed"
 	echo "current_until=$NOW_until"
 	;;
 release)
@@ -587,10 +601,10 @@ stage)
 		"flash it once over the serial console (init/flash --loader)"
 	[ "$(digest < "$image")" = "$want" ] || fail "$image is not $want"
 	[ "$(head -c 4 "$image")" = hsqs ] || fail "$image is not a SquashFS root"
+	case ${4:-} in ''|--unsigned) ;; *) fail "usage: system-update stage IMAGE SHA256 [--unsigned]" ;; esac
 	permitted "$want" "${4:-}" "this root" root || fail "this unit takes releases: verify one first " \
 		"(system-update release), whose manifest lists this root; " \
 		"or pass --unsigned for a build of your own"
-	case ${4:-} in ''|--unsigned) ;; *) fail "usage: system-update stage IMAGE SHA256 [--unsigned]" ;; esac
 	root=$(volume rootfs)
 	sys=/sys/class/ubi/${root##*/}
 	room=$(($(cat "$sys/reserved_ebs") * $(cat "$sys/usable_eb_size")))
@@ -601,8 +615,9 @@ stage)
 	request=$(request)
 	unwritten "$request" "not staged" root
 	check_staged_release "$request" loader_new "${4:-}"
+	relnote=$(staged_release_for "${4:-}")
 	/usr/sbin/durable-run sh -eu -c '
-		staged=$1 image=$2 want=$3 root=$4 old=$5 size=$6
+		staged=$1 image=$2 want=$3 root=$4 old=$5 size=$6 relnote=$7
 		mkdir -p "$staged"
 		# A loader staged beside it stays; the request goes first, so nothing half is acted on.
 		keep=$(sed -n "/^loader_new=/p" "$staged/request" 2>/dev/null || :)
@@ -615,13 +630,24 @@ stage)
 		sync
 		[ "$(sha256sum < "$staged/rootfs.new" | cut -d" " -f1)" = "$want" ]
 		[ "$(sha256sum < "$staged/rootfs.old" | cut -d" " -f1)" = "$old" ]
+		# The release note is committed atomically before the request appears, so a power cut
+		# can never leave a staged signed release without its floor note.
+		if [ -n "$relnote" ]; then
+			printf "%s\n" "$relnote" > "$staged/release.part"
+			sync
+			mv "$staged/release.part" "$staged/release"
+			sync
+			[ "$(cat "$staged/release")" = "$relnote" ]
+		else
+			rm -f "$staged/release" "$staged/release.part"
+			sync
+		fi
 		# The request last and whole: the loader acts on it alone.
 		{ printf "update_new=%s\nupdate_old=%s\n" "$want" "$old"; [ -z "$keep" ] || echo "$keep"; } > "$staged/request.part"
 		sync
 		mv "$staged/request.part" "$staged/request"
 		sync
-	' sh "$STAGED" "$image" "$want" "$root" "$old" "$size" || fail "nothing is staged"
-	if [ "${4:-}" = --unsigned ]; then unnote_release; else note_release; fi
+	' sh "$STAGED" "$image" "$want" "$root" "$old" "$size" "$relnote" || fail "nothing is staged"
 	echo "system-update: staged $want over $old; reboot to have the loader write it"
 	;;
 stage-loader)
@@ -646,8 +672,9 @@ stage-loader)
 	request=$(request)
 	unwritten "$request" "not staged" loader
 	check_staged_release "$request" update_new "${4:-}"
+	relnote=$(staged_release_for "${4:-}")
 	/usr/sbin/durable-run sh -eu -c '
-		staged=$1 image=$2 want=$3 size=$4
+		staged=$1 image=$2 want=$3 size=$4 relnote=$5
 		mkdir -p "$staged"
 		keep=$(sed -n "/^update_/p" "$staged/request" 2>/dev/null || :)
 		rm -f "$staged/request" "$staged/request.part" "$staged/loader.new"
@@ -657,12 +684,21 @@ stage-loader)
 		cp "$image" "$staged/loader.new"
 		sync
 		[ "$(sha256sum < "$staged/loader.new" | cut -d" " -f1)" = "$want" ]
+		if [ -n "$relnote" ]; then
+			printf "%s\n" "$relnote" > "$staged/release.part"
+			sync
+			mv "$staged/release.part" "$staged/release"
+			sync
+			[ "$(cat "$staged/release")" = "$relnote" ]
+		else
+			rm -f "$staged/release" "$staged/release.part"
+			sync
+		fi
 		{ [ -z "$keep" ] || echo "$keep"; printf "loader_new=%s\n" "$want"; } > "$staged/request.part"
 		sync
 		mv "$staged/request.part" "$staged/request"
 		sync
-	' sh "$STAGED" "$image" "$want" "$size" || fail "no loader is staged"
-	if [ "${4:-}" = --unsigned ]; then unnote_release; else note_release; fi
+	' sh "$STAGED" "$image" "$want" "$size" "$relnote" || fail "no loader is staged"
 	echo "system-update: staged the loader $want; reboot to have the first loader write and start it"
 	;;
 confirm)
@@ -679,15 +715,19 @@ confirm)
 		[ "$(second_loader)" = "$loader" ] || fail "loader-b does not hold the staged loader $loader"
 	fi
 	# What was staged from a release moves the floor up to it: nothing older is taken again.
-	# (Read like the request: a read that cannot be made is not "from no release", which
-	# settled the update and left the floor where it was.)
-	got=$(durable_read sh -c '[ ! -f "$1/release" ] || echo "release: $(cat "$1/release")"' sh "$STAGED") || exit 1
+	# (Read like the request: a read that cannot be made is not "from no release", and a release
+	# note that exists but does not read stops settlement instead of skipping the floor ratchet.)
+	got=$(durable_read sh -c 'if [ -e "$1/release" ]; then echo "has_release=yes"; if [ -f "$1/release" ]; then echo "release: $(cat "$1/release")"; fi; else echo "has_release=no"; fi' sh "$STAGED") || exit 1
+	has_release=$(printf '%s\n' "$got" | sed -n 's/^has_release=//p')
 	noted=$(printf '%s\n' "$got" | sed -n 's/^release: //p')
-	number=${noted%% *}
-	case $number in *[!0-9]*) number= ;; esac
-	if [ -n "$number" ]; then
+	number=
+	if [ "$has_release" = yes ]; then
+		valid_release_note "$noted" || fail "the staged release note ($STAGED/release) does not read; nothing is settled"
+		number=${noted%% *}
 		kept=$(floor) || exit 1
 		[ "$number" -gt "$kept" ] || number=
+	elif [ "$has_release" != no ]; then
+		fail "the staged release note ($STAGED/release) could not be checked; nothing is settled"
 	fi
 	# The number first, then what was staged: a unit that stops between the two has moved
 	# its floor and still has its update to settle, not the other way round.

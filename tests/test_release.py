@@ -53,10 +53,13 @@ WITH_NOW = USUAL + ((NOW_KEY, 'timestamp'),)
 
 
 def signing(number):
-    """(public key, sign) of a fixed test key; the test is skipped where nothing can sign."""
+    """(public key, sign) of a fixed test key; the test is skipped where nothing can sign
+    (or fails loudly when W1700K_REQUIRE_CRYPTO is set)."""
     try:
         return seal.signer(bytes((number,)) * 32)
     except seal.Refused as error:
+        if os.environ.get('W1700K_REQUIRE_CRYPTO') not in (None, '', '0'):
+            raise AssertionError(f'W1700K_REQUIRE_CRYPTO is set, but {error}') from None
         raise unittest.SkipTest(str(error)) from None
 
 
@@ -1594,7 +1597,7 @@ class UpdateScript(Scripted):
         for word in ('--from-release', '--trust-me'):
             refused = self.stage('stage', UNIT_ROOT, word)
             self.assertEqual(refused.returncode, 1)
-            self.assertIn('takes releases', refused.stderr)
+            self.assertIn('usage: system-update stage', refused.stderr)
         self.assertFalse((self.dir / 'durable/update').exists(), 'nothing was staged')
         owned = self.stage('stage', UNIT_ROOT, '--unsigned')
         self.assertEqual(owned.returncode, 0, owned.stderr)
@@ -1953,6 +1956,11 @@ esac
         self.assertEqual(self.release(7).returncode, 0)
 
     def test_stage_refuses_unknown_fourth_argument_and_mixed_signed_unsigned_or_cross_release(self):
+        # Unknown 4th argument is rejected BEFORE checking release verification (parity with stage-loader).
+        before_verify = self.stage('stage', NEW_ROOT, '--unsign')
+        self.assertEqual(before_verify.returncode, 1)
+        self.assertIn('usage: system-update stage', before_verify.stderr)
+        self.assertNotIn('verify one first', before_verify.stderr)
         self.release(7)
         bad = self.stage('stage', NEW_ROOT, '--unsign')
         self.assertEqual(bad.returncode, 1)
@@ -1977,6 +1985,56 @@ esac
         mixed2 = self.stage('stage', NEW_ROOT)
         self.assertEqual(mixed2.returncode, 1)
         self.assertIn('an unsigned part is already staged', mixed2.stderr)
+
+    def test_confirm_and_stage_fail_closed_on_torn_or_corrupt_staged_release_note(self):
+        self.release(7)
+        self.assertEqual(self.stage('stage-loader', LOADER_IMAGE).returncode, 0)
+        note_path = self.dir / 'durable/update/release'
+        self.assertTrue(note_path.is_file())
+        self.assertFalse((self.dir / 'durable/update/release.part').exists(), 'atomic rename left no .part file')
+        # A torn/empty or malformed staged release note must stop confirm rather than settling without moving floor.
+        for label, bad in (('empty', ''), ('garbage', 'not-a-number\n'), ('zero release', f'0 {"ab" * 32}\n'),
+                           ('missing digest', '7\n'), ('short digest', '7 abcd\n'),
+                           ('uppercase hex', f'7 {"AB" * 32}\n'), ('extra field', f'7 {"ab" * 32} extra\n')):
+            with self.subTest(label):
+                note_path.write_text(bad)
+                refused = self.confirm_loader()
+                self.assertEqual(refused.returncode, 1)
+                self.assertIn('staged release note', refused.stderr)
+                self.assertTrue((self.dir / 'durable/update/request').exists(), 'nothing was forgotten')
+                self.assertEqual(self.state_of()['release'], '0', 'floor untouched')
+                # Staging a sibling part beside a torn note also refuses rather than treating it as unsigned.
+                self.assertEqual(self.release(7).returncode, 0)
+                sib = self.stage('stage', NEW_ROOT)
+                self.assertEqual(sib.returncode, 1)
+                self.assertIn('staged release note', sib.stderr)
+                sib_u = self.stage('stage', NEW_ROOT, '--unsigned')
+                self.assertEqual(sib_u.returncode, 1)
+                self.assertIn('staged release note', sib_u.stderr)
+
+    def test_staged_release_note_is_committed_before_request_appears(self):
+        """A power cut during staging can never leave a live request for a signed release without its floor note."""
+        self.release(7)
+        # Intercept mv inside durable-run to record the exact atomic commit order.
+        (self.dir / 'bin').mkdir(exist_ok=True)
+        order_log = self.dir / 'mv-order.log'
+        mv_shim = self.dir / 'bin/mv'
+        mv_shim.write_text(f'#!/bin/sh\necho "$*" >> {order_log}\nexec /bin/mv "$@"\n')
+        mv_shim.chmod(0o755)
+        loader_img = self.dir / 'work/loader'
+        loader_img.write_bytes(LOADER_IMAGE)
+        staged = subprocess.run(
+            ['sh', str(self.script), 'stage-loader', str(loader_img),
+             hashlib.sha256(LOADER_IMAGE).hexdigest()],
+            capture_output=True, text=True,
+            env=dict(os.environ, PATH=f'{self.dir}/bin:{os.environ["PATH"]}'))
+        self.assertEqual(staged.returncode, 0, staged.stderr)
+        moves = order_log.read_text().splitlines()
+        rel_idx = next((i for i, m in enumerate(moves) if 'release.part' in m and m.endswith('/release')), None)
+        req_idx = next((i for i, m in enumerate(moves) if 'request.part' in m and m.endswith('/request')), None)
+        self.assertIsNotNone(rel_idx, f'release must be moved atomically from release.part: {moves}')
+        self.assertIsNotNone(req_idx, f'request must be moved atomically from request.part: {moves}')
+        self.assertLess(rel_idx, req_idx, f'release note must commit before request becomes live: {moves}')
 
     def test_seed_release_sets_initial_floor_at_the_bench_only_for_what_runs(self):
         path = self.dir / 'rel7.tar'
@@ -2892,6 +2950,100 @@ class Issued(unittest.TestCase):
             self.assertEqual(seal.body_of(links(held.read_bytes())[-1]), seal.body_of(self.chain()[-1]))
             self.assertEqual([seal.parse_list(seal.body_of(link)).label for link in links(held.read_bytes())], ['1.1', '2.1', '2.3'],
                              'the first list, the one that began the epoch it is in, and the one it holds')
+
+    @unittest.skipUnless(shutil.which(CC), 'no C compiler')
+    def test_write_file_fsyncs_parent_directory_after_rename(self):
+        """L4 regression: write_file() in seal/release.c must fsync the temp file, rename it into
+        place, and then fsync the parent directory so the rename survives a sudden power cut."""
+        tracer = r'''
+#define _POSIX_C_SOURCE 200809L
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+int __real_rename(const char *oldpath, const char *newpath);
+int __real_fsync(int fd);
+
+static void log_event(const char *kind, const char *a, const char *b) {
+    const char *path = getenv("TRACE_LOG");
+    if (!path) return;
+    FILE *f = fopen(path, "a");
+    if (!f) return;
+    if (b) fprintf(f, "%s %s -> %s\n", kind, a, b);
+    else fprintf(f, "%s %s\n", kind, a);
+    fclose(f);
+}
+
+int __wrap_rename(const char *oldpath, const char *newpath) {
+    int rc = __real_rename(oldpath, newpath);
+    if (rc == 0) log_event("RENAME", oldpath, newpath);
+    return rc;
+}
+
+int __wrap_fsync(int fd) {
+    struct stat st;
+    char linkbuf[64], resolved[512];
+    int rc = __real_fsync(fd);
+    if (rc == 0 && fstat(fd, &st) == 0) {
+        snprintf(linkbuf, sizeof linkbuf, "/proc/self/fd/%d", fd);
+        ssize_t n = readlink(linkbuf, resolved, sizeof resolved - 1);
+        resolved[n > 0 ? n : 0] = '\0';
+        log_event(S_ISDIR(st.st_mode) ? "FSYNC_DIR" : "FSYNC_FILE", resolved, NULL);
+    }
+    return rc;
+}
+'''
+        with tempfile.TemporaryDirectory() as work:
+            work_path = Path(work)
+            tracer_c = work_path / 'tracer.c'
+            tracer_c.write_text(tracer)
+            program = work_path / 'w1700k-release-traced'
+            subprocess.run(
+                [CC, '-std=c99', '-D_POSIX_C_SOURCE=200809L', '-Wno-comment', '-I', str(SEAL),
+                 '-I', str(SEAL / 'include'), *(str(SEAL / source) for source in SOURCES),
+                 str(tracer_c), '-Wl,--wrap=rename', '-Wl,--wrap=fsync', '-o', str(program)],
+                check=True, capture_output=True)
+            out_dir = work_path / 'durable'
+            out_dir.mkdir()
+            held = out_dir / 'held'
+            sealed = work_path / 'first.wms2'
+            sealed.write_bytes(self.chain()[0])
+            trace_log = work_path / 'trace.log'
+            res = subprocess.run(
+                [str(program), 'rotate', '--first', '--out', str(held), str(sealed)],
+                capture_output=True, text=True, env=dict(os.environ, TRACE_LOG=str(trace_log)))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            events = trace_log.read_text().splitlines()
+            fsync_file_idx = next((i for i, e in enumerate(events) if e == f'FSYNC_FILE {held}.part'), None)
+            rename_idx = next((i for i, e in enumerate(events) if e == f'RENAME {held}.part -> {held}'), None)
+            fsync_dir_idx = next((i for i, e in enumerate(events) if e == f'FSYNC_DIR {out_dir}'), None)
+            self.assertIsNotNone(fsync_file_idx, f'expected FSYNC_FILE on .part: {events}')
+            self.assertIsNotNone(rename_idx, f'expected RENAME .part -> target: {events}')
+            self.assertIsNotNone(fsync_dir_idx, f'expected FSYNC_DIR on parent dir: {events}')
+            self.assertLess(fsync_file_idx, rename_idx, f'file fsync must precede rename: {events}')
+            self.assertLess(rename_idx, fsync_dir_idx, f'parent dir fsync must follow rename: {events}')
+
+    def test_bundle_caps_carried_rotation_count(self):
+        with tempfile.TemporaryDirectory() as work:
+            tar_path = Path(work) / 'too-many.tar'
+            first = self.chain()[0]
+            files = {
+                'manifest.json': b'{"format":1,"partitions":{},"files":{}}\n',
+                bundle.LOADER: b'loader',
+                bundle.ROOT: b'root',
+            }
+            for i in range(1, bundle.ROTATIONS_MOST + 2):
+                files[f'keys/1.{i}.wms2'] = first
+            with tarfile.open(tar_path, 'w') as archive:
+                for name, data in files.items():
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    archive.addfile(info, io.BytesIO(data))
+            with self.assertRaisesRegex(StepFailed, f'more than {bundle.ROTATIONS_MOST} rotations'):
+                bundle.read_release(tar_path)
+            with self.assertRaisesRegex(StepFailed, f'more than {bundle.ROTATIONS_MOST} rotations'):
+                bundle.rotations(tar_path)
 
 
 if __name__ == '__main__':

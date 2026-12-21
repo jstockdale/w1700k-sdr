@@ -342,6 +342,14 @@ def _open(envelope, topic):
     return struct.unpack_from('<Q', header, 22)[0], body, signature, _signed(header, body, topic)
 
 
+def release_number(envelope):
+    """The release number a release envelope carries (parsed from its WMS2 header, unverified)."""
+    release, _, _, _ = _open(envelope, TOPIC)
+    if not 0 < release <= RELEASE_MOST:
+        raise Refused(f'a release has a number from 1 to {RELEASE_MOST}')
+    return release
+
+
 def unseal(envelope, keys):
     """(release number, body, the key that sealed it) of a release sealed by one of the public
     keys `keys`: a list's release keys."""

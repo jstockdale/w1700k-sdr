@@ -80,6 +80,8 @@ def main():
                      or args.detect_only or args.no_boot):
         parser.error('--ssh updates the root or the loader: use it with --rootfs, --loader or both')
     joint = bool(args.bundle or (args.ssh and args.loader and args.rootfs))
+    if args.unsigned and not (args.ssh or args.bundle):
+        parser.error('--unsigned is only used over the network (with --ssh or --bundle)')
     if args.current is not None and not joint:
         parser.error('--current is only used with --bundle or --ssh (loader and root together)')
     current = args.current if args.current is not None else settings['current']
