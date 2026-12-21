@@ -263,7 +263,7 @@ def current(args):
             _, _, sealed = bundle.read_release(args.archive)
             if not sealed:
                 raise StepFailed(f'{args.archive} is not a sealed release: there is no number and manifest to name')
-            release = int.from_bytes(sealed[22:30], 'little')
+            release = seal.release_number(sealed)
             manifest = hashlib.sha256(seal.body_of(sealed)).hexdigest()
         elif args.release is not None:
             if not args.manifest:

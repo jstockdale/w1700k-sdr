@@ -63,6 +63,8 @@ jobs:
 
       - name: Run the tests
         id: check
+        env:
+          W1700K_REQUIRE_CRYPTO: '1'
         run: |
           set -o pipefail
           make check 2>&1 | tee check.log
@@ -71,7 +73,7 @@ jobs:
       # they said; and each failed test as an annotation, which a pull request's checks show.
       - name: Say what the tests did
         if: always() && steps.check.outcome != 'skipped'
-        run: python3 tools/ci_report.py check.log
+        run: python3 tools/ci_report.py --fail-on-skip cryptography check.log
 
       - name: Keep the test report
         if: always()
