@@ -2102,7 +2102,7 @@ class Current(Scripted):
         self.assertEqual(self.release(7).returncode, 0, 'a unit on the current list takes releases')
         again = self.show(statement(3, a_list(1, WITH_NOW), release=7, manifest='cd' * 32, until=99000))
         self.assertIn('this is the statement kept', again.stdout)
-        self.assertEqual(os.listdir(self.dir / 'durable'), sorted(os.listdir(self.dir / 'durable')))
+        self.assertEqual(sorted(os.listdir(self.dir / 'durable')), ['current', 'keys'])
         self.assertFalse(list((self.dir / 'durable').glob('*.part')))
 
     def test_a_unit_shown_that_a_newer_list_exists_takes_no_release_until_it_holds_it(self):
