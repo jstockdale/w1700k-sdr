@@ -36,7 +36,7 @@ trap 'cleanup $?' EXIT
 trap 'trap - EXIT; cleanup 1; exit 125' INT TERM HUP PIPE
 mkdir "$lock" 2>/dev/null || fail "durable is already open"
 locked=1
-: > "$lock/opening"
+printf '%s\n' "$$" > "$lock/opening"
 
 mtd=
 for node in "$sys"/class/mtd/mtd[0-9]*; do

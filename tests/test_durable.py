@@ -295,6 +295,20 @@ echo "/dev/ubi1_0 {self.mountpoint} ubifs rw,noatime 0 0" >> "{self.mounts}"
         self.assertEqual(self.run_cmd(DURABLE_CLOSE).returncode, 0)
         self.assertFalse(self.lock.exists())
 
+    def test_durable_close_recovers_stale_opening_sentinel_after_sigkill(self):
+        """If durable-open was SIGKILLed mid-open leaving $lock/opening with a dead PID,
+        durable-close clears the stale sentinel and recovers /durable cleanly."""
+        self.lock.mkdir()
+        (self.lock / 'opening').write_text('999999\n')
+        (self.sys / 'class/ubi/ubi1').mkdir()
+        with self.mounts.open('a') as f:
+            f.write(f'/dev/ubi1_0 {self.mountpoint} ubifs rw,noatime 0 0\n')
+        res = self.run_cmd(DURABLE_CLOSE)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(self.lock.exists())
+        self.assertFalse((self.sys / 'class/ubi/ubi1').exists())
+        self.assertNotIn(f' {self.mountpoint} ubifs ', self.mounts.read_text())
+
 
 if __name__ == '__main__':
     unittest.main()

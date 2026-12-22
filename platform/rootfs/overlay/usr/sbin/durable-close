@@ -9,7 +9,14 @@ sys=${W1700K_DURABLE_SYS:-/sys}
 mounts=${W1700K_DURABLE_MOUNTS:-/proc/mounts}
 fail() { echo "durable-close: $*" >&2; exit 1; }
 [ -d "$lock" ] || fail "durable is not open"
-[ ! -e "$lock/opening" ] || fail "durable-open is still in progress"
+if [ -e "$lock/opening" ]; then
+	opener=$(cat "$lock/opening" 2>/dev/null || :)
+	case $opener in
+	''|*[!0-9]*) ;;
+	*) ! kill -0 "$opener" 2>/dev/null || fail "durable-open (pid $opener) is still in progress" ;;
+	esac
+	rm -f "$lock/opening"
+fi
 sync
 if grep -Fq " $mountpoint ubifs " "$mounts" 2>/dev/null; then
 	umount "$mountpoint" || fail "$mountpoint is busy"
