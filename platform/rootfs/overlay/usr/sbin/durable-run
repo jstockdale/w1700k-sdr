@@ -5,22 +5,51 @@ set -u
 [ "$#" -gt 0 ] || { echo "usage: durable-run command [args...]" >&2; exit 2; }
 open=${W1700K_DURABLE_OPEN:-/usr/sbin/durable-open}
 close=${W1700K_DURABLE_CLOSE:-/usr/sbin/durable-close}
+opened=0
+opening=0
 closed=0
+child=
 finish()
 {
+	[ "$opened" = 1 ] || return 0
 	[ "$closed" = 1 ] && return 0
 	closed=1
 	"$close"
 }
-"$open" || exit 1
+on_signal()
+{
+	trap '' INT TERM HUP PIPE
+	if [ "$opening" = 1 ] && [ -n "$child" ]; then
+		kill "$child" 2>/dev/null || :
+		open_rc=0
+		wait "$child" 2>/dev/null || open_rc=$?
+		opening=0
+		child=
+		[ "$open_rc" = 0 ] && opened=1
+	elif [ -n "$child" ]; then
+		kill "$child" 2>/dev/null || :
+		wait "$child" 2>/dev/null || :
+		child=
+	fi
+	finish
+	exit 125
+}
+trap on_signal INT TERM HUP PIPE
+opening=1
+"$open" &
+child=$!
+open_rc=0
+wait "$child" || open_rc=$?
+opening=0
 child=
-trap '[ -z "$child" ] || { kill "$child" 2>/dev/null || :; wait "$child" 2>/dev/null || :; }; finish; exit 125' INT TERM HUP PIPE
+[ "$open_rc" = 0 ] || exit 1
+opened=1
 exec 3<&0
 "$@" <&3 3<&- &
 child=$!
 exec 3<&-
-wait "$child"
-status=$?
+status=0
+wait "$child" || status=$?
 child=
 trap - INT TERM HUP PIPE
 finish || [ "$status" != 0 ] || status=1

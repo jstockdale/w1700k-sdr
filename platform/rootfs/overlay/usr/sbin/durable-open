@@ -25,15 +25,18 @@ cleanup()
 			ubidetach -d "$DURABLE_UBI" || :
 		fi
 		if is_mounted || is_attached; then
+			rm -f "$lock/opening" 2>/dev/null || :
 			return 0
 		fi
 	fi
+	rm -f "$lock/opening" 2>/dev/null || :
 	rmdir "$lock" 2>/dev/null || :
 }
 trap 'cleanup $?' EXIT
 trap 'trap - EXIT; cleanup 1; exit 125' INT TERM HUP PIPE
 mkdir "$lock" 2>/dev/null || fail "durable is already open"
 locked=1
+: > "$lock/opening"
 
 mtd=
 for node in "$sys"/class/mtd/mtd[0-9]*; do
@@ -54,5 +57,6 @@ ubiattach -d "$DURABLE_UBI" -m "$mtd"
 volume=$sys/class/ubi/ubi${DURABLE_UBI}_${DURABLE_VOLUME_ID}
 [ "$(cat "$volume/name")" = durable ] || fail "volume $DURABLE_VOLUME_ID is not durable"
 mount -t ubifs -o noatime "/dev/ubi${DURABLE_UBI}_${DURABLE_VOLUME_ID}" "$mountpoint"
+rm -f "$lock/opening"
 echo "durable-open: $mountpoint mounted from mtd$mtd"
 trap - EXIT INT TERM HUP PIPE

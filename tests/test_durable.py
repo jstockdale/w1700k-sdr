@@ -198,6 +198,103 @@ mv "{self.mounts}.new" "{self.mounts}"
         self.assertFalse((self.sys / 'class/ubi/ubi1').exists())
         self.assertNotIn(f' {self.mountpoint} ubifs ', self.mounts.read_text())
 
+    def test_durable_run_signal_while_durable_open_is_mid_flight(self):
+        """Regression for step 3 hardware catch: TERM/HUP/INT sent to durable-run alone while
+        durable-open is mid-mount must unwind durable-open and leave storage clean."""
+        self._write_exe('mount', f'''\
+echo "mount $*" >> "{self.log}"
+echo "/dev/ubi1_0 {self.mountpoint} ubifs rw,noatime 0 0" >> "{self.mounts}"
+touch "{self.dir}/in-mount"
+sleep 1
+''')
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            with self.subTest(sig=sig.name):
+                marker = self.dir / 'in-mount'
+                if marker.exists():
+                    marker.unlink()
+                with subprocess.Popen(
+                    ['sh', str(DURABLE_RUN), 'sh', '-c', 'echo should-not-run'],
+                    env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    preexec_fn=self._restore_signals,
+                ) as proc:
+                    deadline = time.monotonic() + 5
+                    while not marker.exists() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue(marker.exists())
+                    proc.send_signal(sig)
+                    out, _ = proc.communicate(timeout=5)
+                    self.assertEqual(proc.returncode, 125)
+                    self.assertNotIn('should-not-run', out)
+                self.assertFalse(self.lock.exists())
+                self.assertFalse((self.sys / 'class/ubi/ubi1').exists())
+                self.assertNotIn(f' {self.mountpoint} ubifs ', self.mounts.read_text())
+                # Follow-up open succeeds cleanly.
+                self._install_fakes()
+                self.assertEqual(self.run_cmd(DURABLE_OPEN).returncode, 0)
+                self.assertEqual(self.run_cmd(DURABLE_CLOSE).returncode, 0)
+                self._write_exe('mount', f'''\
+echo "mount $*" >> "{self.log}"
+echo "/dev/ubi1_0 {self.mountpoint} ubifs rw,noatime 0 0" >> "{self.mounts}"
+touch "{self.dir}/in-mount"
+sleep 1
+''')
+
+    def test_durable_run_signal_when_opener_completes_zero_still_closes(self):
+        """If durable-run is signalled right as durable-open finishes and exits 0 (ignoring
+        TERM after clearing its trap), durable-run waits for it and calls durable-close."""
+        fake_open = self._write_exe('slow-open', f'''\
+trap '' TERM
+mkdir "{self.lock}"
+mkdir -p "{self.sys}/class/ubi/ubi1"
+echo "/dev/ubi1_0 {self.mountpoint} ubifs rw,noatime 0 0" >> "{self.mounts}"
+touch "{self.dir}/opened"
+sleep 0.2
+exit 0
+''')
+        env = {**self.env(), 'W1700K_DURABLE_OPEN': str(fake_open)}
+        with subprocess.Popen(
+            ['sh', str(DURABLE_RUN), 'sh', '-c', 'echo should-not-run'],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            preexec_fn=self._restore_signals,
+        ) as proc:
+            deadline = time.monotonic() + 5
+            while not (self.dir / 'opened').exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue((self.dir / 'opened').exists())
+            proc.send_signal(signal.SIGTERM)
+            out, _ = proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 125)
+            self.assertNotIn('should-not-run', out)
+        self.assertFalse(self.lock.exists())
+        self.assertFalse((self.sys / 'class/ubi/ubi1').exists())
+        self.assertNotIn(f' {self.mountpoint} ubifs ', self.mounts.read_text())
+
+    def test_durable_close_refuses_while_durable_open_is_in_progress(self):
+        """durable-close must not remove /run/durable.lock out from under an in-flight opener."""
+        self._write_exe('mount', f'''\
+echo "mount $*" >> "{self.log}"
+touch "{self.dir}/in-mount"
+sleep 0.4
+echo "/dev/ubi1_0 {self.mountpoint} ubifs rw,noatime 0 0" >> "{self.mounts}"
+''')
+        with subprocess.Popen(
+            ['sh', str(DURABLE_OPEN)], env=self.env(),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            preexec_fn=self._restore_signals,
+        ) as proc:
+            deadline = time.monotonic() + 5
+            while not (self.dir / 'in-mount').exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue((self.dir / 'in-mount').exists())
+            raced = self.run_cmd(DURABLE_CLOSE)
+            self.assertNotEqual(raced.returncode, 0)
+            self.assertIn('still in progress', raced.stderr)
+            self.assertTrue(self.lock.is_dir())
+            proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 0)
+        self.assertEqual(self.run_cmd(DURABLE_CLOSE).returncode, 0)
+        self.assertFalse(self.lock.exists())
+
 
 if __name__ == '__main__':
     unittest.main()
