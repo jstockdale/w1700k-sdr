@@ -285,9 +285,12 @@ def consult(link, state, where, terms, archive_release=None, now_ms=None, fetch=
             != (state.get('current_list'), state.get('current_release'), state.get('current_until'))
             or (state.get('current_manifest') and statement.manifest_sha256 != state['current_manifest'])
             or (state.get('current_sealed') and str(statement.sealed_ms) != state['current_sealed'])):
-        say(f'the statement at {where} is ANOTHER statement {kept} than the one this unit keeps: two were sealed '
-            'under one number. It says nothing. Going on without it')
-        return
+        if terms != 'release':
+            say(f'the statement at {where} is ANOTHER statement {kept} than the one this unit keeps: two were sealed '
+                'under one number; this is a build of your own, which the unit takes on your word')
+            return
+        raise StepFailed(f'the statement at {where} is ANOTHER statement {kept} than the one this unit keeps: two '
+                         'were sealed under one number')
     stamp = lambda ms: time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(ms / 1000))
     print(f'  current: list {statement.label}' + (f', release {statement.release}' if statement.release else ', no release')
           + f' (statement {statement.number}, sealed {stamp(statement.sealed_ms)} by {by.name}, good until '

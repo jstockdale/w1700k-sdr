@@ -145,7 +145,11 @@ keep)
 	fi
 	lines=0
 	for kind in $KINDS; do
-		[ ! -r "$(file_of "$kind")" ] || lines=$((lines + 1))
+		file=$(file_of "$kind")
+		[ -r "$file" ] || continue
+		line=$(public "$kind" "$file") || fail "$file is not a usable $kind host key"
+		[ "$state" = built-in ] || echo "$line" > "$file.pub"
+		lines=$((lines + 1))
 	done
 	[ "$lines" -gt 0 ] || fail "this boot has no host key to keep"
 	# The keys go in on stdin, so no command line carries one.

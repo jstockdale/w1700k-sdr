@@ -1202,7 +1202,7 @@ class WhatIsCurrent(Releases):
         self.assertIn('AN OLDER ONE', self.said())
         self.assertEqual(unit.now(), 'behind', 'the unit holds its own line whatever the host was handed')
 
-    def test_another_statement_under_the_number_the_unit_keeps_says_nothing(self):
+    def test_another_statement_under_the_number_the_unit_keeps_hard_stops_releases(self):
         unit = ReleaseUnit(self.held)
         unit.statement = seal.read_statement(self.held, self.statement(7).read_bytes())[0]
         for name, options in (('another release', {'release': 6}), ('other dates', {'good_for': 3_600_000}),
@@ -1211,10 +1211,19 @@ class WhatIsCurrent(Releases):
             with self.subTest(name):
                 self.printed.reset_mock()
                 (self.work / 'current-7.wms2').unlink()
-                self.assertEqual(self.run_update(unit, self.release(4), current=self.statement(7, **options)), 0)
-                self.assertIn('ANOTHER statement 7 than the one this unit keeps', self.said())
+                forked = self.statement(7, **options)
+                with self.assertRaisesRegex(StepFailed, 'ANOTHER statement 7 than the one this unit keeps'):
+                    self.run_update(unit, self.release(4), current=forked)
                 self.assertNotIn('current', self.verbs(unit))
-                self.assertEqual(unit.floor, 4)
+                self.assertEqual((unit.staged, unit.lstaged, unit.running), ('', '', OLD))
+                self.assertEqual(unit.floor, 0)
+        # Owner's explicit --unsigned build is warned loudly and not locked out.
+        self.printed.reset_mock()
+        (self.work / 'current-7.wms2').unlink()
+        self.assertEqual(self.run_update(unit, unsigned=True, current=self.statement(7, release=6)), 0)
+        self.assertIn('ANOTHER statement 7 than the one this unit keeps', self.said())
+        self.assertNotIn('current', self.verbs(unit))
+        self.assertEqual(unit.running, self.root)
 
     def test_a_forked_statement_naming_another_list_under_the_held_stamp_hard_stops_releases(self):
         forked_list = keys_list(1, *USUAL[:2], (3, 'release', 'stranger'), self.NOW)

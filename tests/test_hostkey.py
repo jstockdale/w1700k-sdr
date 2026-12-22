@@ -201,6 +201,19 @@ class HostKeys(unittest.TestCase):
         self.assertEqual(self.store.read_text(), f'host_ed25519={self.in_use().hex()}\n')
         self.assertEqual(self.record(), 'lasting none')
 
+    def test_keep_replace_refreshes_cached_public_key_and_rejects_corrupt_key(self):
+        self.hostkey('boot')
+        (self.keys / 'dropbear_ed25519_host_key').write_bytes(key_file(7))
+        kept = self.hostkey('keep', '--replace')
+        self.assertIn('hostkey ' + public_of(key_file(7)), kept.stdout.splitlines())
+        self.assertIn('hostkey ' + public_of(key_file(7)), self.hostkey('status').stdout.splitlines())
+        self.assertEqual(self.store.read_text(), f'host_ed25519={key_file(7).hex()}\n')
+        (self.keys / 'dropbear_ed25519_host_key').write_bytes(b'not-a-key')
+        bad = self.hostkey('keep', '--replace', ok=False)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn('not a usable ed25519 host key', bad.stderr)
+        self.assertEqual(self.store.read_text(), f'host_ed25519={key_file(7).hex()}\n')
+
     def test_a_root_from_before_carries_the_key_built_into_it_across(self):
         # No start-up record: that root never ran `boot`. Its key is in its own /etc/dropbear.
         self.keys.mkdir()

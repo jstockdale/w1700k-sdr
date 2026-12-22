@@ -314,7 +314,8 @@ of a second to the second; `init/flash --loader` over the console also clears
 
 Both updates need a loader that knows them. A unit installed before they
 existed says so before anything is sent; give it the new loader once, over the
-serial console: `init/flash --loader`.
+serial console: `init/flash --loader` (add `--stock-transport serial` on a host
+without a UDP-69 redirect).
 
 ### Signed releases
 
