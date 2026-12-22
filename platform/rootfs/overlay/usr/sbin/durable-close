@@ -2,12 +2,19 @@
 # SPDX-License-Identifier: MIT
 # Unmount /durable and detach its UBI device.
 set -eu
-. /etc/w1700k/storage.conf
-lock=/run/durable.lock
+. "${W1700K_DURABLE_CONF:-/etc/w1700k/storage.conf}"
+lock=${W1700K_DURABLE_LOCK:-/run/durable.lock}
+mountpoint=${W1700K_DURABLE_MOUNT:-/durable}
+sys=${W1700K_DURABLE_SYS:-/sys}
+mounts=${W1700K_DURABLE_MOUNTS:-/proc/mounts}
 fail() { echo "durable-close: $*" >&2; exit 1; }
 [ -d "$lock" ] || fail "durable is not open"
 sync
-umount /durable || fail "/durable is busy"
-ubidetach -d "$DURABLE_UBI" || fail "cannot detach ubi$DURABLE_UBI"
+if grep -Fq " $mountpoint ubifs " "$mounts" 2>/dev/null; then
+	umount "$mountpoint" || fail "$mountpoint is busy"
+fi
+if [ -e "$sys/class/ubi/ubi$DURABLE_UBI" ]; then
+	ubidetach -d "$DURABLE_UBI" || fail "cannot detach ubi$DURABLE_UBI"
+fi
 rmdir "$lock"
-echo "durable-close: /durable closed"
+echo "durable-close: $mountpoint closed"

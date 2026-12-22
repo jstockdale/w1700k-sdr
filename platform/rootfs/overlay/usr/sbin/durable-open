@@ -3,24 +3,42 @@
 # Attach the durable UBI volume read-write and mount it on /durable.
 # Close it again with durable-close; durable-run wraps one command in both.
 set -eu
-. /etc/w1700k/storage.conf
-lock=/run/durable.lock
-attached=0
-mounted=0
+. "${W1700K_DURABLE_CONF:-/etc/w1700k/storage.conf}"
+lock=${W1700K_DURABLE_LOCK:-/run/durable.lock}
+mountpoint=${W1700K_DURABLE_MOUNT:-/durable}
+sys=${W1700K_DURABLE_SYS:-/sys}
+mounts=${W1700K_DURABLE_MOUNTS:-/proc/mounts}
+locked=0
+ours=0
 fail() { echo "durable-open: $*" >&2; exit 1; }
+is_mounted() { grep -Fq " $mountpoint ubifs " "$mounts" 2>/dev/null; }
+is_attached() { [ -e "$sys/class/ubi/ubi$DURABLE_UBI" ]; }
 cleanup()
 {
-	[ $? = 0 ] && return
-	[ "$mounted" = 0 ] || umount /durable || :
-	[ "$attached" = 0 ] || ubidetach -d "$DURABLE_UBI" || :
+	[ "$1" = 0 ] && return 0
+	[ "$locked" = 1 ] || return 0
+	if [ "$ours" = 1 ]; then
+		if is_mounted; then
+			umount "$mountpoint" || :
+		fi
+		if ! is_mounted && is_attached; then
+			ubidetach -d "$DURABLE_UBI" || :
+		fi
+		if is_mounted || is_attached; then
+			return 0
+		fi
+	fi
 	rmdir "$lock" 2>/dev/null || :
 }
-trap cleanup EXIT INT TERM HUP
+trap 'cleanup $?' EXIT
+trap 'trap - EXIT; cleanup 1; exit 125' INT TERM HUP PIPE
 mkdir "$lock" 2>/dev/null || fail "durable is already open"
+locked=1
 
 mtd=
-for node in /sys/class/mtd/mtd[0-9]*; do
+for node in "$sys"/class/mtd/mtd[0-9]*; do
 	case $node in *ro) continue ;; esac
+	[ -r "$node/name" ] || continue
 	[ "$(cat "$node/name")" = durable ] || continue
 	[ -z "$mtd" ] || fail "more than one durable MTD"
 	[ "$(cat "$node/offset")" = "$((DURABLE_OFFSET))" ] || fail "durable offset differs"
@@ -28,13 +46,13 @@ for node in /sys/class/mtd/mtd[0-9]*; do
 	mtd=${node##*mtd}
 done
 [ -n "$mtd" ] || fail "no durable MTD"
-[ ! -e "/sys/class/ubi/ubi$DURABLE_UBI" ] || fail "ubi$DURABLE_UBI is already in use"
+! is_attached || fail "ubi$DURABLE_UBI is already in use"
+! is_mounted || fail "$mountpoint is already mounted"
 
+ours=1
 ubiattach -d "$DURABLE_UBI" -m "$mtd"
-attached=1
-volume=/sys/class/ubi/ubi${DURABLE_UBI}_${DURABLE_VOLUME_ID}
+volume=$sys/class/ubi/ubi${DURABLE_UBI}_${DURABLE_VOLUME_ID}
 [ "$(cat "$volume/name")" = durable ] || fail "volume $DURABLE_VOLUME_ID is not durable"
-mount -t ubifs -o noatime "/dev/ubi${DURABLE_UBI}_${DURABLE_VOLUME_ID}" /durable
-mounted=1
-trap - EXIT INT TERM HUP
-echo "durable-open: /durable mounted from mtd$mtd"
+mount -t ubifs -o noatime "/dev/ubi${DURABLE_UBI}_${DURABLE_VOLUME_ID}" "$mountpoint"
+echo "durable-open: $mountpoint mounted from mtd$mtd"
+trap - EXIT INT TERM HUP PIPE

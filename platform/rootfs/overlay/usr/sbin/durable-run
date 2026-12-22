@@ -3,10 +3,25 @@
 # Run one command with /durable open, closing it afterwards whatever happens.
 set -u
 [ "$#" -gt 0 ] || { echo "usage: durable-run command [args...]" >&2; exit 2; }
-/usr/sbin/durable-open || exit 1
-trap '/usr/sbin/durable-close; exit 125' INT TERM HUP
-"$@"
+open=${W1700K_DURABLE_OPEN:-/usr/sbin/durable-open}
+close=${W1700K_DURABLE_CLOSE:-/usr/sbin/durable-close}
+closed=0
+finish()
+{
+	[ "$closed" = 1 ] && return 0
+	closed=1
+	"$close"
+}
+"$open" || exit 1
+child=
+trap '[ -z "$child" ] || { kill "$child" 2>/dev/null || :; wait "$child" 2>/dev/null || :; }; finish; exit 125' INT TERM HUP PIPE
+exec 3<&0
+"$@" <&3 3<&- &
+child=$!
+exec 3<&-
+wait "$child"
 status=$?
-trap - INT TERM HUP
-/usr/sbin/durable-close || [ "$status" != 0 ] || status=1
+child=
+trap - INT TERM HUP PIPE
+finish || [ "$status" != 0 ] || status=1
 exit "$status"
