@@ -151,6 +151,26 @@ def status(link):
     return dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
 
 
+def check_rollback_settled(state):
+    """Refuse to start an update while rollback marks from an earlier unconfirmed update remain
+    unsettled in the loader's environment: nothing is written or cancelled until the operator
+    reboots to settle them."""
+    marks = []
+    if state.get('failed'):
+        marks.append(f'root {state["failed"][:12]}')
+    if state.get('loader_failed'):
+        marks.append(f'loader {state["loader_failed"][:12]}')
+    if not marks:
+        return
+    which = ' and '.join(marks)
+    if state.get('staged') or state.get('loader_staged'):
+        raise StepFailed(f'unsettled rollback marks remain from an earlier rollback ({which}), and its '
+                         'staged request is still present: clear it (`system-update cancel`), reboot '
+                         'the unit once so its loader settles and clears the rollback marks, then retry this update')
+    raise StepFailed(f'unsettled rollback marks remain from an earlier rollback ({which}): '
+                     'reboot the unit once so its loader settles and clears them, then retry this update')
+
+
 # What system-update is told when staging the loader and the root, by the terms admit() found.
 STAGING_FLAGS = {'any': ([], []), 'unsigned': (['--unsigned'], ['--unsigned']), 'release': ([], [])}
 
@@ -440,7 +460,8 @@ def run(settings, serial=None, authorized_key=None, link=None, clock=time.monoto
     if state['running'] == digest and state.get('staged') == digest:
         print('  rootfs: already written, by a run that did not get to confirm it')
         return confirm(link, digest)       # (its storage was checked when it booted)
-    if state.get('staged') or state.get('tried') or state.get('failed'):
+    check_rollback_settled(state)
+    if state.get('staged') or state.get('tried'):
         print('  clearing an earlier update that was left staged')
         cancel(link)
     if state['running'] == digest:
@@ -544,6 +565,7 @@ def run_joint(settings, serial=None, authorized_key=None, bundle_path=None, link
     check_layout(link, layout)
     print(f'flash: the unit runs root {state["running"][:12]}, second loader '
           f'{state["second_loader"][:12] or "absent"}')
+    check_rollback_settled(state)
     state = catch_up(link, state, rotations)
     terms = admit(link, state, sealed, unsigned)
     archive_release = seal.release_number(sealed) if terms == 'release' else None
@@ -612,7 +634,10 @@ def run_joint(settings, serial=None, authorized_key=None, bundle_path=None, link
     loader_ok = not need_loader or (state.get('second_loader') == loader and state.get('loader_booted') == loader)
     if root_ok and loader_ok:
         return confirm_joint(link, root if need_root else None, loader if need_loader else None, storage)
-    cancel(link)
+    root_written = need_root and state['running'] == root
+    loader_written = need_loader and state.get('second_loader') == loader
+    if not root_written and not loader_written:
+        cancel(link)
     what = [text for ok, text in ((loader_ok, 'the new loader did not start, or was removed again'),
                                   (root_ok, f'the new root does not run (root {state["running"][:12]} does)'))
             if not ok]
@@ -661,8 +686,8 @@ def run_loader(settings, serial=None, authorized_key=None, link=None, clock=time
     if state['second_loader'] == digest and state.get('loader_staged') == digest:
         print('  loader: already written, by a run that did not get to confirm it')
         return confirm_loader(link, digest)
-    if any(state.get(key) for key in ('staged', 'tried', 'failed', 'loader_staged', 'loader_tried',
-                                      'loader_failed')):
+    check_rollback_settled(state)
+    if any(state.get(key) for key in ('staged', 'tried', 'loader_staged', 'loader_tried')):
         print('  clearing an earlier update that was left staged')
         cancel(link)
     if state['second_loader'] == digest:

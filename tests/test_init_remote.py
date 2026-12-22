@@ -370,10 +370,23 @@ class Remote(unittest.TestCase):
 
     def test_an_earlier_update_left_staged_is_cleared_first(self):
         unit = Unit()
-        unit.staged, unit.previous, unit.failed = 'f' * 64, OLD, 'f' * 64
+        unit.staged, unit.previous = 'f' * 64, OLD
         self.assertEqual(self.run_update(unit), 0)
         self.assertEqual(self.verbs(unit)[:3], ['status', 'cancel', 'cat'])
         self.assertEqual(unit.running, self.new)
+
+    def test_unsettled_rollback_marks_refuse_update_before_writing(self):
+        unit = Unit()
+        unit.failed = 'f' * 64
+        with self.assertRaisesRegex(StepFailed, 'unsettled rollback marks remain from an earlier rollback.*reboot'):
+            self.run_update(unit)
+        self.assertEqual(self.verbs(unit), ['status'], 'nothing written or cancelled')
+        # With the failed staged request still present, the message names cancel + reboot.
+        unit.staged, unit.previous = 'f' * 64, OLD
+        unit.calls.clear()
+        with self.assertRaisesRegex(StepFailed, 'unsettled rollback marks.*system-update cancel.*reboot'):
+            self.run_update(unit)
+        self.assertEqual(self.verbs(unit), ['status'], 'nothing written or cancelled')
 
 
 
@@ -536,6 +549,18 @@ class RemoteLoader(unittest.TestCase):
         self.assertEqual(self.run_update(unit), 0)
         self.assertEqual(self.verbs(unit), ['status', 'confirm'])
 
+    def test_unsettled_rollback_marks_refuse_loader_update_before_writing(self):
+        unit = LoaderUnit()
+        unit.failed = self.new
+        with self.assertRaisesRegex(StepFailed, 'unsettled rollback marks remain from an earlier rollback.*reboot.*retry'):
+            self.run_update(unit)
+        self.assertEqual(self.verbs(unit), ['status'], 'nothing written, staged, or cancelled')
+        unit.reboot()
+        unit.down = 0
+        unit.calls.clear()
+        self.assertEqual(self.run_update(unit), 0)
+        self.assertEqual(unit.second, self.new)
+
 
 
 class JointUnit:
@@ -600,6 +625,8 @@ class JointUnit:
             self.staged = self.previous = self.lstaged = ''
             return 0, 'system-update: settled\n'
         if verb == 'cancel':
+            if (self.staged and self.running == self.staged) or (self.lstaged and self.second == self.lstaged):
+                return 1, 'system-update: not cancelled: staged image is written and runs, unconfirmed\n'
             self.staged = self.previous = self.lstaged = ''
             return 0, 'system-update: nothing is staged\n'
         raise AssertionError(command)
@@ -762,13 +789,39 @@ class RemoteJoint(unittest.TestCase):
         self.assertEqual(self.verbs(unit), ['status'], 'nothing left to do')
 
     def test_a_part_that_did_not_take_leaves_nothing_confirmed(self):
+        # Neither part took: request is cleared.
+        unit = JointUnit(root_takes=False, loader_takes=False)
+        with self.assertRaisesRegex(StepFailed, 'the new loader did not start.*the new root does not run.*Nothing was confirmed'):
+            self.run_update(unit)
+        self.assertEqual((unit.staged, unit.lstaged), ('', ''), 'neither part written: request is cleared')
+        # One part written unconfirmed, the other did not take: request MUST stay so the next
+        # reboot undoes the unconfirmed half (cancel would refuse on the unit).
         unit = JointUnit(root_takes=False)
         with self.assertRaisesRegex(StepFailed, 'the new root does not run.*Nothing was confirmed'):
             self.run_update(unit)
-        self.assertEqual((unit.staged, unit.lstaged), ('', ''), 'the request is cleared')
+        self.assertEqual((unit.staged, unit.lstaged), (self.root, self.loader))
         unit = JointUnit(loader_takes=False)
-        with self.assertRaisesRegex(StepFailed, 'the new loader did not start'):
+        with self.assertRaisesRegex(StepFailed, 'the new loader did not start.*Nothing was confirmed'):
             self.run_update(unit)
+        self.assertEqual((unit.staged, unit.lstaged), (self.root, self.loader))
+
+    def test_unsettled_rollback_marks_refuse_joint_update_until_reboot_settles(self):
+        """Finding 3: an update requested straight after a rollback (unsettled loader_failed /
+        failed marks) refuses before touching the unit; after one plain reboot settles the marks,
+        the exact same update succeeds."""
+        unit = JointUnit()
+        unit.lfailed = self.loader
+        unit.failed = 'e' * 64
+        with self.assertRaisesRegex(StepFailed, 'unsettled rollback marks remain from an earlier rollback.*reboot.*retry'):
+            self.run_update(unit)
+        self.assertEqual(self.verbs(unit), ['status'], 'nothing written, staged, or cancelled')
+        self.assertEqual((unit.staged, unit.lstaged, unit.running, unit.second), ('', '', OLD, ''))
+        # One plain reboot with nothing staged settles the marks, and the retry succeeds.
+        unit.reboot()
+        unit.down = 0
+        unit.calls.clear()
+        self.assertEqual(self.run_update(unit), 0)
+        self.assertEqual((unit.running, unit.second), (self.root, self.loader))
 
 
 def keys_list(stamp, *rows):

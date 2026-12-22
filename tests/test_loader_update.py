@@ -276,6 +276,7 @@ class Model(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn('not found', result.stderr)
         self.assertNotIn('not modelled', result.stderr)
+        self.stdout = result.stdout
         lines = log.read_text().splitlines()
         # Every boot reads the unit's identity, once in each loader that runs; what it makes of
         # it is BoardName's business, and the rest of a boot is told without it.
@@ -520,6 +521,21 @@ class SecondLoader(LoaderUpdate):
         self.assertIsNone(self.second())
         self.assertEqual(self.root(), self.OLD)
         self.assertEqual(self.saved(), {'loader_failed': digest(self.B1), 'update_failed': digest(self.NEW)})
+
+    def test_a_joint_update_whose_loader_failed_before_leaves_the_root_alone(self):
+        """Finding 3 loader-side atomicity: if a joint update stages a loader already marked
+        loader_failed alongside a new root, neither half is written."""
+        self.stage_loader(self.B1, root=(self.NEW, self.OLD))
+        self.boot()
+        self.boot()                                             # unconfirmed: both undone, marks saved
+        self.assertEqual(self.saved(), {'loader_failed': digest(self.B1), 'update_failed': digest(self.NEW)})
+        newer = b'hsqs a newer root' * 100
+        self.stage_loader(self.B1, root=(newer, self.OLD))      # same failed loader, different root
+        self.assertEqual(self.boot(), [f'booted {digest(self.OLD)}'])
+        self.assertIn('loader: this one failed before; left alone', self.stdout)
+        self.assertIn('update: the staged loader failed before; leaving the root alone', self.stdout)
+        self.assertIsNone(self.second())
+        self.assertEqual(self.root(), self.OLD)
 
     def test_a_root_update_does_not_disturb_a_second_loader_in_place(self):
         (self.model / 'loaderb').write_bytes(self.B1)
